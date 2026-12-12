@@ -6,6 +6,14 @@ id = "pulsar.trait_editor"
 name = "Trait Editor"
 description = "The editor of trait definitions (.trait.json)"
 enabled_by_default = true
+# The example traits it ships (examples_assets/examples).
+provides = [
+  { id = "pulsar.trait_editor.example_traits", kind = "trait", members = [
+    "examples.Damageable",
+    "examples.Interactable",
+    "examples.Lootable",
+  ] },
+]
 requires = []
 
 # The plugin's root crate (the package in this directory): the one place it
