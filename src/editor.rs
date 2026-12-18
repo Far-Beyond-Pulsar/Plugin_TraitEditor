@@ -1,8 +1,13 @@
+mod shared;
+
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{prelude::*, *};
+use shared::{loaded_key, SHARED_FIELDS};
 use ui::{
     button::{Button, ButtonVariants},
+    collab::{share_model, ModelShare},
     dock::{Panel, PanelEvent, PanelState},
     h_flex,
     input::{InputEvent, InputState, TextInput},
@@ -13,11 +18,15 @@ use ui_types_common::{
 };
 
 struct ParameterDraft {
+    /// Identity in shared editing; not saved.
+    key: String,
     name: Entity<InputState>,
     type_ref: Entity<InputState>,
 }
 
 struct MethodDraft {
+    /// Identity in shared editing; not saved.
+    key: String,
     name: Entity<InputState>,
     return_type: Entity<InputState>,
     doc: Entity<InputState>,
@@ -26,12 +35,29 @@ struct MethodDraft {
 }
 
 impl MethodDraft {
+    /// An empty draft for a method someone else added.
+    fn blank(key: String, window: &mut Window, cx: &mut Context<TraitEditor>) -> Self {
+        let method = TraitMethod {
+            name: String::new(),
+            signature: MethodSignature {
+                params: Vec::new(),
+                return_type: TypeRef::primitive("()"),
+            },
+            default_body: None,
+            doc: None,
+        };
+        Self::from_asset(&method, key, window, cx)
+    }
+
     fn from_asset(
         method: &TraitMethod,
+        key: String,
         window: &mut Window,
         cx: &mut Context<TraitEditor>,
     ) -> Self {
+        let mut used = HashSet::new();
         Self {
+            key,
             name: field_input(window, cx, &method.name, "method_name"),
             return_type: field_input(
                 window,
@@ -55,15 +81,33 @@ impl MethodDraft {
                 .signature
                 .params
                 .iter()
-                .map(|param| ParameterDraft::from_asset(param, window, cx))
+                .map(|param| {
+                    let key = loaded_key(&param.name, &mut used);
+                    ParameterDraft::from_asset(param, key, window, cx)
+                })
                 .collect(),
         }
     }
 }
 
 impl ParameterDraft {
-    fn from_asset(param: &MethodParam, window: &mut Window, cx: &mut Context<TraitEditor>) -> Self {
+    /// An empty draft for a parameter someone else added.
+    fn blank(key: String, window: &mut Window, cx: &mut Context<TraitEditor>) -> Self {
+        let param = MethodParam {
+            name: String::new(),
+            type_ref: TypeRef::primitive("String"),
+        };
+        Self::from_asset(&param, key, window, cx)
+    }
+
+    fn from_asset(
+        param: &MethodParam,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<TraitEditor>,
+    ) -> Self {
         Self {
+            key,
             name: field_input(window, cx, &param.name, "parameter"),
             type_ref: field_input(
                 window,
@@ -93,6 +137,7 @@ pub struct TraitEditor {
     dirty: bool,
     load_error: Option<String>,
     save_status: Option<Result<(), String>>,
+    share: Option<ModelShare>,
 }
 
 impl TraitEditor {
@@ -101,7 +146,9 @@ impl TraitEditor {
             Ok(asset) => (asset, None),
             Err(error) => (empty_asset(file_path.as_path()), Some(error.to_string())),
         };
-        Self::from_asset(file_path, asset, load_error, window, cx)
+        let mut editor = Self::from_asset(file_path, asset, load_error, window, cx);
+        editor.share = Some(share_model(SHARED_FIELDS, window, cx));
+        editor
     }
 
     fn from_asset(
@@ -112,7 +159,9 @@ impl TraitEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         let read_only = engine_fs::virtual_fs::mount_of(&file_path);
+        let mut used = HashSet::new();
         Self {
+            share: None,
             file_path,
             focus_handle: cx.focus_handle(),
             name: field_input(window, cx, &asset.name, "Rust type name"),
@@ -137,7 +186,10 @@ impl TraitEditor {
             methods: asset
                 .methods
                 .iter()
-                .map(|method| MethodDraft::from_asset(method, window, cx))
+                .map(|method| {
+                    let key = loaded_key(&method.name, &mut used);
+                    MethodDraft::from_asset(method, key, window, cx)
+                })
                 .collect(),
             dirty: false,
             load_error,
@@ -161,8 +213,9 @@ impl TraitEditor {
             default_body: None,
             doc: None,
         };
+        let key = uuid::Uuid::new_v4().to_string();
         self.methods
-            .push(MethodDraft::from_asset(&method, window, cx));
+            .push(MethodDraft::from_asset(&method, key, window, cx));
         self.mark_dirty(cx);
     }
 
@@ -172,9 +225,12 @@ impl TraitEditor {
                 name: "value".to_owned(),
                 type_ref: TypeRef::primitive("String"),
             };
-            method
-                .params
-                .push(ParameterDraft::from_asset(&parameter, window, cx));
+            method.params.push(ParameterDraft::from_asset(
+                &parameter,
+                uuid::Uuid::new_v4().to_string(),
+                window,
+                cx,
+            ));
             self.mark_dirty(cx);
         }
     }
@@ -337,7 +393,9 @@ impl TraitEditor {
     fn reset_to_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let asset = empty_asset(&self.file_path);
         let file_path = self.file_path.clone();
+        let share = self.share.take();
         *self = Self::from_asset(file_path, asset, None, window, cx);
+        self.share = share;
         self.dirty = true;
         cx.notify();
     }
@@ -378,7 +436,8 @@ impl Panel for TraitEditor {
 }
 
 impl Render for TraitEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.bind_carets(window, cx);
         let theme = cx.theme();
         let save_button = Button::new("save-trait")
             .label(if self.dirty { "Save Changes" } else { "Save" })
