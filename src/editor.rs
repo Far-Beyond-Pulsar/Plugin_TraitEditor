@@ -418,6 +418,10 @@ impl Panel for TraitEditor {
         Some(self.file_path.clone())
     }
 
+    fn tab_unsaved(&self, _cx: &App) -> bool {
+        self.dirty
+    }
+
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
         self.file_path
             .file_name()
