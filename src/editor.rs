@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{prelude::*, *};
+use rust_i18n::t;
 use shared::{loaded_key, SHARED_FIELDS};
 use ui::{
     button::{Button, ButtonVariants},
@@ -63,19 +64,19 @@ impl MethodDraft {
                 window,
                 cx,
                 &format_type_ref(&method.signature.return_type),
-                "return type (default: ())",
+                &t!("TraitEditor.Placeholder.ReturnType"),
             ),
             doc: multiline_input(
                 window,
                 cx,
                 method.doc.as_deref().unwrap_or_default(),
-                "Method documentation",
+                &t!("TraitEditor.Placeholder.MethodDoc"),
             ),
             default_body: multiline_input(
                 window,
                 cx,
                 method.default_body.as_deref().unwrap_or_default(),
-                "Optional default body",
+                &t!("TraitEditor.Placeholder.DefaultBody"),
             ),
             params: method
                 .signature
@@ -113,7 +114,7 @@ impl ParameterDraft {
                 window,
                 cx,
                 &format_type_ref(&param.type_ref),
-                "type (primitive, path, alias:Name)",
+                &t!("TraitEditor.Placeholder.ParameterType"),
             ),
         }
     }
@@ -164,13 +165,23 @@ impl TraitEditor {
             share: None,
             file_path,
             focus_handle: cx.focus_handle(),
-            name: field_input(window, cx, &asset.name, "Rust type name"),
-            display_name: field_input(window, cx, &asset.display_name, "Display name"),
+            name: field_input(
+                window,
+                cx,
+                &asset.name,
+                &t!("TraitEditor.Placeholder.RustTypeName"),
+            ),
+            display_name: field_input(
+                window,
+                cx,
+                &asset.display_name,
+                &t!("TraitEditor.DisplayName"),
+            ),
             description: multiline_input(
                 window,
                 cx,
                 asset.description.as_deref().unwrap_or_default(),
-                "Describe the contract this trait provides",
+                &t!("TraitEditor.Placeholder.Description"),
             ),
             id: asset.id.clone(),
             supertraits: multiline_input(
@@ -180,7 +191,7 @@ impl TraitEditor {
                     "
 ",
                 ),
-                "Supertrait ids or project paths, one per line",
+                &t!("TraitEditor.Placeholder.Supertraits"),
             ),
             meta: asset.meta.clone(),
             methods: asset
@@ -196,9 +207,7 @@ impl TraitEditor {
             // A trait the engine or a plugin serves (its read-only mount)
             // says so up front; saving it fails with the mount's error.
             save_status: read_only.map(|mount| {
-                Err(format!(
-                    "Read-only: this trait is served by '{mount}'. Copy it into the project to make your own."
-                ))
+                Err(t!("TraitEditor.Error.ReadOnly", mount = mount.to_string()).to_string())
             }),
         }
     }
@@ -268,17 +277,23 @@ impl TraitEditor {
         let description = input_value(&self.description, cx).trim().to_owned();
         validate_name(&name).map_err(|error| error.to_string())?;
         if display_name.is_empty() {
-            return Err("Display name cannot be empty".to_owned());
+            return Err(t!("TraitEditor.Error.DisplayNameEmpty").to_string());
         }
 
         let mut method_names = std::collections::HashSet::new();
         let mut methods = Vec::with_capacity(self.methods.len());
         for (method_index, method) in self.methods.iter().enumerate() {
             let method_name = input_value(&method.name, cx).trim().to_owned();
-            validate_name(&method_name)
-                .map_err(|error| format!("Method {}: {}", method_index + 1, error))?;
+            validate_name(&method_name).map_err(|error| {
+                t!(
+                    "TraitEditor.Error.Method",
+                    number = method_index + 1,
+                    error = error.to_string()
+                )
+                .to_string()
+            })?;
             if !method_names.insert(method_name.clone()) {
-                return Err(format!("Method name '{}' is duplicated", method_name));
+                return Err(t!("TraitEditor.Error.DuplicateMethod", name = method_name).to_string());
             }
 
             let mut parameter_names = std::collections::HashSet::new();
@@ -286,25 +301,31 @@ impl TraitEditor {
             for (param_index, parameter) in method.params.iter().enumerate() {
                 let parameter_name = input_value(&parameter.name, cx).trim().to_owned();
                 validate_name(&parameter_name).map_err(|error| {
-                    format!(
-                        "Method '{}', parameter {}: {}",
-                        method_name,
-                        param_index + 1,
-                        error
+                    t!(
+                        "TraitEditor.Error.ParameterName",
+                        method = method_name,
+                        number = param_index + 1,
+                        error = error.to_string()
                     )
+                    .to_string()
                 })?;
                 if !parameter_names.insert(parameter_name.clone()) {
-                    return Err(format!(
-                        "Parameter '{}' is duplicated in method '{}'",
-                        parameter_name, method_name
-                    ));
+                    return Err(t!(
+                        "TraitEditor.Error.DuplicateParameter",
+                        parameter = parameter_name,
+                        method = method_name
+                    )
+                    .to_string());
                 }
                 let type_ref =
                     parse_type_ref(&input_value(&parameter.type_ref, cx)).map_err(|error| {
-                        format!(
-                            "Method '{}', parameter '{}': {}",
-                            method_name, parameter_name, error
+                        t!(
+                            "TraitEditor.Error.ParameterType",
+                            method = method_name,
+                            parameter = parameter_name,
+                            error = error
                         )
+                        .to_string()
                     })?;
                 params.push(MethodParam {
                     name: parameter_name,
@@ -312,8 +333,15 @@ impl TraitEditor {
                 });
             }
 
-            let return_type = parse_type_ref(&input_value(&method.return_type, cx))
-                .map_err(|error| format!("Method '{}': {}", method_name, error))?;
+            let return_type =
+                parse_type_ref(&input_value(&method.return_type, cx)).map_err(|error| {
+                    t!(
+                        "TraitEditor.Error.ReturnType",
+                        method = method_name,
+                        error = error
+                    )
+                    .to_string()
+                })?;
             let doc = non_empty(input_value(&method.doc, cx));
             let default_body = non_empty(input_value(&method.default_body, cx));
             methods.push(TraitMethod {
@@ -353,16 +381,17 @@ impl TraitEditor {
             },
         };
         let index = load_type_index_for_asset(&self.file_path)?;
-        ui_types_common::validate_trait(&asset, &index)
-            .map_err(|error| format!("Trait definition is invalid: {error}"))?;
+        ui_types_common::validate_trait(&asset, &index).map_err(|error| {
+            t!("TraitEditor.Error.Invalid", error = error.to_string()).to_string()
+        })?;
         Ok(asset)
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(error) = &self.load_error {
-            self.save_status = Some(Err(format!(
-                "The source file failed to load. Choose ‘Start with an empty trait’ before saving: {error}"
-            )));
+            self.save_status = Some(Err(
+                t!("TraitEditor.Error.SourceFailed", error = error).to_string()
+            ));
             cx.notify();
             return;
         }
@@ -376,10 +405,13 @@ impl TraitEditor {
         };
 
         let result = serde_json::to_vec_pretty(&asset)
-            .map_err(|error| format!("Could not serialize trait: {error}"))
+            .map_err(|error| {
+                t!("TraitEditor.Error.Serialize", error = error.to_string()).to_string()
+            })
             .and_then(|bytes| {
-                engine_fs::virtual_fs::write_file(&self.file_path, &bytes)
-                    .map_err(|error| format!("Could not save trait: {error}"))
+                engine_fs::virtual_fs::write_file(&self.file_path, &bytes).map_err(|error| {
+                    t!("TraitEditor.Error.Save", error = error.to_string()).to_string()
+                })
             });
         if result.is_ok() {
             self.id = asset.id.clone();
@@ -426,8 +458,8 @@ impl Panel for TraitEditor {
         self.file_path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("Trait Editor")
-            .to_owned()
+            .map(str::to_owned)
+            .unwrap_or_else(|| t!("TraitEditor.Title").to_string())
             .into_any_element()
     }
 
@@ -444,7 +476,11 @@ impl Render for TraitEditor {
         self.bind_carets(window, cx);
         let theme = cx.theme();
         let save_button = Button::new("save-trait")
-            .label(if self.dirty { "Save Changes" } else { "Save" })
+            .label(if self.dirty {
+                t!("TraitEditor.SaveChanges").to_string()
+            } else {
+                t!("TraitEditor.Save").to_string()
+            })
             .disabled(self.load_error.is_some())
             .primary()
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
@@ -463,7 +499,12 @@ impl Render for TraitEditor {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Trait Definition"))
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(t!("TraitEditor.Heading").to_string()),
+                            )
                             .child(
                                 div()
                                     .text_sm()
@@ -480,110 +521,149 @@ impl Render for TraitEditor {
                         .p_3()
                         .rounded_md()
                         .bg(theme.danger.opacity(0.12))
-                        .child(div().text_sm().text_color(theme.danger).child(format!("Could not load trait: {error}")))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .child(t!("TraitEditor.Error.Load", error = error).to_string()),
+                        )
                         .child(
                             Button::new("reset-trait")
-                                .label("Start with an empty trait")
+                                .label(t!("TraitEditor.StartEmpty").to_string())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.reset_to_empty(window, cx)
                                 })),
                         ),
                 )
             })
-            .child(section("Identity"))
-            .child(labeled_input("Rust name", TextInput::new(&self.name).w_full()))
+            .child(section(t!("TraitEditor.Section.Identity").to_string()))
             .child(labeled_input(
-                "Display name",
+                t!("TraitEditor.RustName").to_string(),
+                TextInput::new(&self.name).w_full(),
+            ))
+            .child(labeled_input(
+                t!("TraitEditor.DisplayName").to_string(),
                 TextInput::new(&self.display_name).w_full(),
             ))
             .child(labeled_input(
-                "Description",
+                t!("TraitEditor.Description").to_string(),
                 TextInput::new(&self.description).w_full(),
             ))
             .child(labeled_input(
-                "Supertraits",
+                t!("TraitEditor.Supertraits").to_string(),
                 TextInput::new(&self.supertraits).w_full(),
             ))
             .when_some(self.id.clone(), |element, id| {
-                element.child(div().text_xs().text_color(theme.muted_foreground).child(format!("Trait id: {id}")))
+                element.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(t!("TraitEditor.TraitId", id = id).to_string()),
+                )
             })
-            .child(section("Required method contracts"))
+            .child(section(t!("TraitEditor.Section.Methods").to_string()))
             .child(
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Add required methods and parameters. Use alias:TypeName to reference a project type alias; other type text is stored as a Rust path."),
+                    .child(t!("TraitEditor.Hint").to_string()),
             )
-            .children(self.methods.iter().enumerate().map(|(method_index, method)| {
-                let remove = Button::new(format!("remove-method-{method_index}"))
-                    .label("Remove")
-                    .danger()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.remove_method(method_index, cx)
-                    }));
-                let add_parameter = Button::new(format!("add-param-{method_index}"))
-                    .label("Add parameter")
-                    .ghost()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.add_parameter(method_index, window, cx)
-                    }));
+            .children(
+                self.methods
+                    .iter()
+                    .enumerate()
+                    .map(|(method_index, method)| {
+                        let remove = Button::new(format!("remove-method-{method_index}"))
+                            .label(t!("TraitEditor.Remove").to_string())
+                            .danger()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.remove_method(method_index, cx)
+                            }));
+                        let add_parameter = Button::new(format!("add-param-{method_index}"))
+                            .label(t!("TraitEditor.AddParameter").to_string())
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.add_parameter(method_index, window, cx)
+                            }));
 
-                v_flex()
-                    .gap_3()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Method {}", method_index + 1)))
-                            .child(remove),
-                    )
-                    .child(labeled_input("Name", TextInput::new(&method.name).w_full()))
-                    .child(labeled_input(
-                        "Return type",
-                        TextInput::new(&method.return_type).w_full(),
-                    ))
-                    .child(
                         v_flex()
-                            .gap_2()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Parameters"))
-                            .children(method.params.iter().enumerate().map(|(parameter_index, parameter)| {
-                                let remove_parameter = Button::new(format!("remove-param-{method_index}-{parameter_index}"))
-                                    .label("×")
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_parameter(method_index, parameter_index, cx)
-                                    }));
+                            .gap_3()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.sidebar)
+                            .child(
                                 h_flex()
                                     .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div().font_weight(FontWeight::SEMIBOLD).child(
+                                            t!("TraitEditor.Method", number = method_index + 1)
+                                                .to_string(),
+                                        ),
+                                    )
+                                    .child(remove),
+                            )
+                            .child(labeled_input(
+                                t!("TraitEditor.Name").to_string(),
+                                TextInput::new(&method.name).w_full(),
+                            ))
+                            .child(labeled_input(
+                                t!("TraitEditor.ReturnType").to_string(),
+                                TextInput::new(&method.return_type).w_full(),
+                            ))
+                            .child(
+                                v_flex()
                                     .gap_2()
-                                    .child(TextInput::new(&parameter.name).flex_1())
-                                    .child(TextInput::new(&parameter.type_ref).flex_1())
-                                    .child(remove_parameter)
-                            }))
-                            .child(add_parameter),
-                    )
-                    .child(labeled_input(
-                        "Documentation",
-                        TextInput::new(&method.doc).w_full(),
-                    ))
-                    .child(labeled_input(
-                        "Default body (optional)",
-                        TextInput::new(&method.default_body).w_full(),
-                    ))
-            }))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(t!("TraitEditor.Parameters").to_string()),
+                                    )
+                                    .children(method.params.iter().enumerate().map(
+                                        |(parameter_index, parameter)| {
+                                            let remove_parameter = Button::new(format!(
+                                                "remove-param-{method_index}-{parameter_index}"
+                                            ))
+                                            .label("×")
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_parameter(
+                                                    method_index,
+                                                    parameter_index,
+                                                    cx,
+                                                )
+                                            }));
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(TextInput::new(&parameter.name).flex_1())
+                                                .child(TextInput::new(&parameter.type_ref).flex_1())
+                                                .child(remove_parameter)
+                                        },
+                                    ))
+                                    .child(add_parameter),
+                            )
+                            .child(labeled_input(
+                                t!("TraitEditor.Documentation").to_string(),
+                                TextInput::new(&method.doc).w_full(),
+                            ))
+                            .child(labeled_input(
+                                t!("TraitEditor.DefaultBody").to_string(),
+                                TextInput::new(&method.default_body).w_full(),
+                            ))
+                    }),
+            )
             .child(
                 Button::new("add-method")
-                    .label("Add required method")
+                    .label(t!("TraitEditor.AddMethod").to_string())
                     .on_click(cx.listener(|this, _, window, cx| this.add_method(window, cx))),
             )
             .when_some(save_status, |element, result| {
                 let (message, color) = match result {
-                    Ok(()) => ("Trait saved successfully".to_owned(), theme.success),
+                    Ok(()) => (t!("TraitEditor.Saved").to_string(), theme.success),
                     Err(error) => (error, theme.danger),
                 };
                 element.child(div().text_sm().text_color(color).child(message))
@@ -593,7 +673,7 @@ impl Render for TraitEditor {
                     div()
                         .text_sm()
                         .text_color(theme.warning)
-                        .child("Unsaved changes"),
+                        .child(t!("TraitEditor.Unsaved").to_string()),
                 )
             });
 
@@ -703,7 +783,7 @@ fn sanitize_type_name(value: &str) -> String {
 fn parse_type_ref(value: &str) -> Result<TypeRef, String> {
     let value = value.trim();
     if value.is_empty() {
-        return Err("Type cannot be empty".to_owned());
+        return Err(t!("TraitEditor.Error.TypeEmpty").to_string());
     }
     if let Some(alias) = value.strip_prefix("alias:") {
         let alias = alias.trim();
@@ -736,7 +816,7 @@ fn load_type_index_for_asset(
 ) -> Result<ui_types_common::TypeIndex, String> {
     let parent = file_path
         .parent()
-        .ok_or_else(|| "Trait asset must be inside a project directory".to_owned())?;
+        .ok_or_else(|| t!("TraitEditor.Error.OutsideProject").to_string())?;
     // Trait assets can live anywhere in the project. Preserve the conventional
     // types/traits layout while also supporting root-level and custom-folder
     // assets created by earlier editor versions.
@@ -744,7 +824,7 @@ fn load_type_index_for_asset(
         parent
             .parent()
             .and_then(std::path::Path::parent)
-            .ok_or_else(|| "Could not resolve the project root for this trait".to_owned())?
+            .ok_or_else(|| t!("TraitEditor.Error.NoProjectRoot").to_string())?
     } else {
         parent
             .ancestors()
@@ -761,16 +841,20 @@ fn load_type_index_for_asset(
     match engine_fs::virtual_fs::exists(&index_path) {
         Ok(false) => Ok(ui_types_common::TypeIndex::default()),
         Ok(true) => {
-            let bytes = engine_fs::virtual_fs::read_file(&index_path)
-                .map_err(|error| format!("Could not load type index: {error}"))?;
-            serde_json::from_slice(&bytes)
-                .map_err(|error| format!("Type index is malformed: {error}"))
+            let bytes = engine_fs::virtual_fs::read_file(&index_path).map_err(|error| {
+                t!("TraitEditor.Error.LoadIndex", error = error.to_string()).to_string()
+            })?;
+            serde_json::from_slice(&bytes).map_err(|error| {
+                t!("TraitEditor.Error.BadIndex", error = error.to_string()).to_string()
+            })
         }
-        Err(error) => Err(format!("Could not inspect type index: {error}")),
+        Err(error) => {
+            Err(t!("TraitEditor.Error.InspectIndex", error = error.to_string()).to_string())
+        }
     }
 }
 
-fn section(title: &'static str) -> impl IntoElement {
+fn section(title: String) -> impl IntoElement {
     div()
         .pt_2()
         .text_sm()
@@ -778,7 +862,7 @@ fn section(title: &'static str) -> impl IntoElement {
         .child(title)
 }
 
-fn labeled_input(label: &'static str, input: impl IntoElement) -> impl IntoElement {
+fn labeled_input(label: String, input: impl IntoElement) -> impl IntoElement {
     v_flex()
         .gap_1()
         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
