@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ui::dock::PanelView;
 
+rust_i18n::i18n!("locales", fallback = "en");
+
 mod editor;
 mod examples;
 
@@ -100,9 +102,9 @@ pub fn load_trait(path: &Path) -> anyhow::Result<ui_types_common::TraitAsset> {
 }
 
 fn normalize_legacy_trait(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| anyhow::anyhow!("trait file must contain a JSON object"))?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!(rust_i18n::t!("TraitEditor.Error.NotAnObject").to_string())
+    })?;
 
     // The original AssetKind::Trait template predates the canonical type-system
     // envelope. Upgrade only those metadata keys that have unambiguous meaning.
