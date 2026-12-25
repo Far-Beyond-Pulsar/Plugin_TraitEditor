@@ -31,7 +31,7 @@ impl BuiltinEditorProvider for TraitEditorBuiltinProvider {
         vec![FileTypeDefinition {
             id: FileTypeId::new("trait"),
             extension: "trait.json".to_owned(),
-            display_name: "Trait Definition".to_owned(),
+            display_name: "Trait Definition".to_string(),
             icon: ui::IconName::Code,
             color: gpui::rgb(0x8B7CF6).into(),
             structure: FileStructure::Standalone,
@@ -53,7 +53,7 @@ impl BuiltinEditorProvider for TraitEditorBuiltinProvider {
     fn editors(&self) -> Vec<EditorMetadata> {
         vec![EditorMetadata {
             id: EditorId::new("trait-editor"),
-            display_name: "Trait Editor".into(),
+            display_name: "Trait Editor".to_string(),
             supported_file_types: vec![FileTypeId::new("trait")],
         }]
     }
@@ -79,6 +79,8 @@ pulsar_plugins::installed!("pulsar-plugin.toml", build);
 
 /// What the plugin registers: its editor provider.
 pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
+    // Text registered in English, translated where shown (`locales/`).
+    pulsar_plugins::translations!(p);
     // The icon the editor shows beside this plugin (Extensions window).
     p.add(pulsar_plugins::PluginIcon {
         origin: p.origin(),
