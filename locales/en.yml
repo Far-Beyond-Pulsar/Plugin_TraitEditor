@@ -51,3 +51,5 @@ TraitEditor.Error.NoProjectRoot: "Could not resolve the project root for this tr
 TraitEditor.Error.LoadIndex: "Could not load type index: %{error}"
 TraitEditor.Error.BadIndex: "Type index is malformed: %{error}"
 TraitEditor.Error.InspectIndex: "Could not inspect type index: %{error}"
+"Trait Editor": "Trait Editor"
+"Trait Definition": "Trait Definition"
