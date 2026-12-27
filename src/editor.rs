@@ -925,6 +925,8 @@ fn labeled_input(label: String, input: impl IntoElement) -> impl IntoElement {
 mod load_tests {
     use gpui::{AppContext as _, TestAppContext};
 
+    use core::prelude::v1::test;
+
     use super::*;
 
     #[gpui::test]
