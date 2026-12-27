@@ -22,6 +22,8 @@ ui.workspace = true
 plugin_editor_api = { workspace = true, features = ["editor"] }
 engine_fs.workspace = true
 ui_types_common.workspace = true
+# Reading and writing the file off the UI thread.
+ui_common.workspace = true
 plugin_manager = { workspace = true }
 # The plugin's descriptor and its registration's origin.
 pulsar_plugins = { workspace = true }
@@ -31,6 +33,9 @@ serde_json.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+gpui-ce = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
