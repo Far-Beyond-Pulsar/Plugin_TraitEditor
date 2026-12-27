@@ -139,11 +139,11 @@ impl TraitEditor {
 
 impl SharedModel for TraitEditor {
     fn shared_file(&self, _cx: &App) -> Option<PathBuf> {
-        self.load_error.is_none().then(|| self.file_path.clone())
+        (!self.is_loading() && self.load_error.is_none()).then(|| self.file_path.clone())
     }
 
     fn shared_snapshot(&self, cx: &App) -> Option<serde_json::Value> {
-        if self.load_error.is_some() {
+        if self.is_loading() || self.load_error.is_some() {
             return None;
         }
         serde_json::to_value(self.shared_trait(cx)).ok()
@@ -155,7 +155,7 @@ impl SharedModel for TraitEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.load_error.is_some() {
+        if self.is_loading() || self.load_error.is_some() {
             return;
         }
         let shared: SharedTrait = match serde_json::from_value(model) {

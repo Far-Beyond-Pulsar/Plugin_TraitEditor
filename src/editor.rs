@@ -14,6 +14,7 @@ use ui::{
     input::{InputEvent, InputState, TextInput},
     v_flex, ActiveTheme, Disableable,
 };
+use ui_common::document_io;
 use ui_types_common::{
     validate_name, MethodParam, MethodSignature, TraitAsset, TraitMethod, TypeKind, TypeRef,
 };
@@ -139,17 +140,48 @@ pub struct TraitEditor {
     load_error: Option<String>,
     save_status: Option<Result<(), String>>,
     share: Option<ModelShare>,
+    /// The file being read. The fields are not shown until it is, so nothing
+    /// can be typed that reading it would replace, or saved over it.
+    loading: Option<Task<()>>,
 }
 
 impl TraitEditor {
     pub fn open(file_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (asset, load_error) = match crate::load_trait(&file_path) {
-            Ok(asset) => (asset, None),
-            Err(error) => (empty_asset(file_path.as_path()), Some(error.to_string())),
-        };
-        let mut editor = Self::from_asset(file_path, asset, load_error, window, cx);
+        let empty = empty_asset(file_path.as_path());
+        let mut editor = Self::from_asset(file_path.clone(), empty, None, window, cx);
         editor.share = Some(share_model(SHARED_FIELDS, window, cx));
+        editor.loading = Some(document_io::read_in(
+            window,
+            cx,
+            &file_path,
+            |path| crate::load_trait(path).map_err(|error| error.to_string()),
+            |editor, read, window, cx| editor.loaded(read, window, cx),
+        ));
         editor
+    }
+
+    /// Show what the file holds.
+    fn loaded(
+        &mut self,
+        read: Result<TraitAsset, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (asset, load_error) = match read {
+            Ok(asset) => (asset, None),
+            Err(error) => (empty_asset(&self.file_path), Some(error)),
+        };
+        let share = self.share.take();
+        let focus_handle = self.focus_handle.clone();
+        *self = Self::from_asset(self.file_path.clone(), asset, load_error, window, cx);
+        self.share = share;
+        // The dock may hold the handle already.
+        self.focus_handle = focus_handle;
+        cx.notify();
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.loading.is_some()
     }
 
     fn from_asset(
@@ -163,6 +195,7 @@ impl TraitEditor {
         let mut used = HashSet::new();
         Self {
             share: None,
+            loading: None,
             file_path,
             focus_handle: cx.focus_handle(),
             name: field_input(
@@ -380,14 +413,15 @@ impl TraitEditor {
                 serde_json::Value::Object(Default::default())
             },
         };
-        let index = load_type_index_for_asset(&self.file_path)?;
-        ui_types_common::validate_trait(&asset, &index).map_err(|error| {
-            t!("TraitEditor.Error.Invalid", error = error.to_string()).to_string()
-        })?;
         Ok(asset)
     }
 
+    /// Check the fields against the project's types and write them, off the UI
+    /// thread. They stay unsaved until the file has them.
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.is_loading() {
+            return;
+        }
         if let Some(error) = &self.load_error {
             self.save_status = Some(Err(
                 t!("TraitEditor.Error.SourceFailed", error = error).to_string()
@@ -403,22 +437,23 @@ impl TraitEditor {
                 return;
             }
         };
+        // The id it is written with, so a later save keeps it.
+        self.id = asset.id.clone();
 
-        let result = serde_json::to_vec_pretty(&asset)
-            .map_err(|error| {
-                t!("TraitEditor.Error.Serialize", error = error.to_string()).to_string()
-            })
-            .and_then(|bytes| {
-                engine_fs::virtual_fs::write_file(&self.file_path, &bytes).map_err(|error| {
-                    t!("TraitEditor.Error.Save", error = error.to_string()).to_string()
-                })
-            });
-        if result.is_ok() {
-            self.id = asset.id.clone();
-            self.dirty = false;
-            self.load_error = None;
-        }
-        self.save_status = Some(result);
+        let written = asset.clone();
+        document_io::write(
+            cx,
+            self.file_path.clone(),
+            move |path| write_trait(path, &written),
+            move |editor, result, cx| {
+                // What was typed meanwhile is not in the file.
+                if result.is_ok() && editor.build_asset(cx).ok().as_ref() == Some(&asset) {
+                    editor.dirty = false;
+                }
+                editor.save_status = Some(result);
+                cx.notify();
+            },
+        );
         cx.notify();
     }
 
@@ -473,6 +508,9 @@ impl Panel for TraitEditor {
 
 impl Render for TraitEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.is_loading() {
+            return document_io::loading_view(cx);
+        }
         self.bind_carets(window, cx);
         let theme = cx.theme();
         let save_button = Button::new("save-trait")
@@ -682,6 +720,7 @@ impl Render for TraitEditor {
             .bg(theme.sidebar)
             .track_focus(&self.focus_handle)
             .child(editor)
+            .into_any_element()
     }
 }
 
@@ -811,6 +850,19 @@ fn non_empty(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+/// Write `asset` to `path` if it is valid among the project's types. Blocks:
+/// not for the UI thread.
+fn write_trait(path: &std::path::Path, asset: &TraitAsset) -> Result<(), String> {
+    let index = load_type_index_for_asset(path)?;
+    ui_types_common::validate_trait(asset, &index)
+        .map_err(|error| t!("TraitEditor.Error.Invalid", error = error.to_string()).to_string())?;
+    let bytes = serde_json::to_vec_pretty(asset).map_err(|error| {
+        t!("TraitEditor.Error.Serialize", error = error.to_string()).to_string()
+    })?;
+    engine_fs::virtual_fs::write_file(path, &bytes)
+        .map_err(|error| t!("TraitEditor.Error.Save", error = error.to_string()).to_string())
+}
+
 fn load_type_index_for_asset(
     file_path: &std::path::Path,
 ) -> Result<ui_types_common::TypeIndex, String> {
@@ -867,4 +919,36 @@ fn labeled_input(label: String, input: impl IntoElement) -> impl IntoElement {
         .gap_1()
         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
         .child(input)
+}
+
+#[cfg(test)]
+mod load_tests {
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::*;
+
+    #[gpui::test]
+    fn a_trait_not_read_yet_cannot_be_saved_over(cx: &mut TestAppContext) {
+        cx.update(ui::init);
+        let dir = std::env::temp_dir().join(format!("trait_editor_load_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Held.trait.json");
+        std::fs::write(&path, "{ definitely not json").unwrap();
+
+        let opened = path.clone();
+        let (editor, cx) =
+            cx.add_window_view(move |window, cx| TraitEditor::open(opened, window, cx));
+        // Saving before the read is done must do nothing.
+        editor.update(cx, |editor, cx| editor.save(cx));
+        cx.run_until_parked();
+        ui_common::document_io::wait_for_writes();
+
+        assert!(editor.read_with(cx, |editor, _| !editor.is_loading()
+            && editor.load_error.is_some()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{ definitely not json"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
