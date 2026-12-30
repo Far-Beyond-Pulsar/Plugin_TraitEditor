@@ -539,8 +539,8 @@ impl Render for TraitEditor {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(t!("TraitEditor.Heading").to_string()),
                             )
                             .child(
@@ -910,7 +910,7 @@ fn section(title: String) -> impl IntoElement {
     div()
         .pt_2()
         .text_sm()
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
 
