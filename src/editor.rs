@@ -898,7 +898,7 @@ fn write_trait(path: &std::path::Path, asset: &TraitAsset) -> Result<(), String>
     let bytes = serde_json::to_vec_pretty(asset).map_err(|error| {
         t!("TraitEditor.Error.Serialize", error = error.to_string()).to_string()
     })?;
-    engine_fs::virtual_fs::write_file(path, &bytes)
+    engine_fs::virtual_fs::save_file(path, &bytes)
         .map_err(|error| t!("TraitEditor.Error.Save", error = error.to_string()).to_string())
 }
 
