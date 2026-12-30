@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use ui::collab::SharedModel;
 use ui::input::InputState;
 
-use super::{input_value, MethodDraft, ParameterDraft, TraitEditor};
+use super::{input_value, Field, MethodDraft, ParameterDraft, TraitEditor};
 
 /// What replicates: everything the form edits (`meta` is not edited).
 pub(super) const SHARED_FIELDS: &[&str] = &[
@@ -21,31 +21,31 @@ pub(super) const SHARED_FIELDS: &[&str] = &[
     "methods/**",
 ];
 
-#[derive(Serialize, Deserialize)]
-struct SharedTrait {
-    name: String,
-    display_name: String,
-    description: String,
-    supertraits: String,
-    id: Option<String>,
-    methods: Vec<SharedMethod>,
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct SharedTrait {
+    pub(super) name: String,
+    pub(super) display_name: String,
+    pub(super) description: String,
+    pub(super) supertraits: String,
+    pub(super) id: Option<String>,
+    pub(super) methods: Vec<SharedMethod>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct SharedMethod {
-    id: String,
-    name: String,
-    return_type: String,
-    doc: String,
-    default_body: String,
-    params: Vec<SharedParameter>,
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct SharedMethod {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) return_type: String,
+    pub(super) doc: String,
+    pub(super) default_body: String,
+    pub(super) params: Vec<SharedParameter>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct SharedParameter {
-    id: String,
-    name: String,
-    type_ref: String,
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct SharedParameter {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) type_ref: String,
 }
 
 /// The identity of a method or parameter read from the file: the same on
@@ -61,15 +61,45 @@ pub(super) fn loaded_key(name: &str, used: &mut HashSet<String>) -> String {
     key
 }
 
-fn set_text(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
-    if input.read(cx).value().as_ref() != text {
-        input.update(cx, |input, cx| {
+/// How [`TraitEditor::show`] brings a field to its new text.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Show {
+    /// In place, keeping the caret: someone else's edit.
+    InPlace,
+    /// In a new input, so that the field's own undo, which knows only the old
+    /// text, does not act on this one.
+    Anew,
+}
+
+fn set_text(
+    input: &mut Entity<InputState>,
+    field: Field,
+    text: &str,
+    how: Show,
+    window: &mut Window,
+    cx: &mut Context<TraitEditor>,
+) {
+    if input.read(cx).value().as_ref() == text {
+        return;
+    }
+    match how {
+        Show::InPlace => input.update(cx, |input, cx| {
             input.set_value_silent(text.to_owned(), window, cx)
-        });
+        }),
+        Show::Anew => *input = field.input(text, window, cx),
     }
 }
 
 impl TraitEditor {
+    /// What undo covers: the form without the trait's id, which a save gives
+    /// and nothing takes back.
+    pub(super) fn form(&self, cx: &App) -> SharedTrait {
+        SharedTrait {
+            id: None,
+            ..self.shared_trait(cx)
+        }
+    }
+
     fn shared_trait(&self, cx: &App) -> SharedTrait {
         SharedTrait {
             name: input_value(&self.name, cx),
@@ -97,6 +127,76 @@ impl TraitEditor {
                         .collect(),
                 })
                 .collect(),
+        }
+    }
+
+    /// Bring the form to `form`, keeping the inputs of what stays.
+    pub(super) fn show(
+        &mut self,
+        form: SharedTrait,
+        how: Show,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut set = |input: &mut Entity<InputState>, field, text: &str| {
+            set_text(input, field, text, how, window, cx)
+        };
+        set(&mut self.name, Field::RustName, &form.name);
+        set(
+            &mut self.display_name,
+            Field::DisplayName,
+            &form.display_name,
+        );
+        set(&mut self.description, Field::Description, &form.description);
+        set(&mut self.supertraits, Field::Supertraits, &form.supertraits);
+
+        let mut old: HashMap<String, MethodDraft> = self
+            .methods
+            .drain(..)
+            .map(|method| (method.key.clone(), method))
+            .collect();
+        for method in form.methods {
+            let mut draft = match old.remove(&method.id) {
+                Some(draft) => draft,
+                None => MethodDraft::blank(method.id, window, cx),
+            };
+            let mut set = |input: &mut Entity<InputState>, field, text: &str| {
+                set_text(input, field, text, how, window, cx)
+            };
+            set(&mut draft.name, Field::MethodName, &method.name);
+            set(
+                &mut draft.return_type,
+                Field::ReturnType,
+                &method.return_type,
+            );
+            set(&mut draft.doc, Field::MethodDoc, &method.doc);
+            set(
+                &mut draft.default_body,
+                Field::DefaultBody,
+                &method.default_body,
+            );
+            let mut old_params: HashMap<String, ParameterDraft> = draft
+                .params
+                .drain(..)
+                .map(|parameter| (parameter.key.clone(), parameter))
+                .collect();
+            for parameter in method.params {
+                let mut input = match old_params.remove(&parameter.id) {
+                    Some(input) => input,
+                    None => ParameterDraft::blank(parameter.id, window, cx),
+                };
+                let mut set = |input: &mut Entity<InputState>, field, text: &str| {
+                    set_text(input, field, text, how, window, cx)
+                };
+                set(&mut input.name, Field::ParameterName, &parameter.name);
+                set(
+                    &mut input.type_ref,
+                    Field::ParameterType,
+                    &parameter.type_ref,
+                );
+                draft.params.push(input);
+            }
+            self.methods.push(draft);
         }
     }
 
@@ -165,42 +265,11 @@ impl SharedModel for TraitEditor {
                 return;
             }
         };
-        set_text(&self.name, &shared.name, window, cx);
-        set_text(&self.display_name, &shared.display_name, window, cx);
-        set_text(&self.description, &shared.description, window, cx);
-        set_text(&self.supertraits, &shared.supertraits, window, cx);
-        self.id = shared.id;
-
-        let mut old: HashMap<String, MethodDraft> = self
-            .methods
-            .drain(..)
-            .map(|method| (method.key.clone(), method))
-            .collect();
-        for method in shared.methods {
-            let mut draft = match old.remove(&method.id) {
-                Some(draft) => draft,
-                None => MethodDraft::blank(method.id, window, cx),
-            };
-            set_text(&draft.name, &method.name, window, cx);
-            set_text(&draft.return_type, &method.return_type, window, cx);
-            set_text(&draft.doc, &method.doc, window, cx);
-            set_text(&draft.default_body, &method.default_body, window, cx);
-            let mut old_params: HashMap<String, ParameterDraft> = draft
-                .params
-                .drain(..)
-                .map(|parameter| (parameter.key.clone(), parameter))
-                .collect();
-            for parameter in method.params {
-                let input = match old_params.remove(&parameter.id) {
-                    Some(input) => input,
-                    None => ParameterDraft::blank(parameter.id, window, cx),
-                };
-                set_text(&input.name, &parameter.name, window, cx);
-                set_text(&input.type_ref, &parameter.type_ref, window, cx);
-                draft.params.push(input);
-            }
-            self.methods.push(draft);
-        }
+        // Typing not noted yet is an edit made here.
+        self.record("TraitEditor.Undo.EditText", None, cx);
+        self.id = shared.id.clone();
+        self.show(shared, Show::InPlace, window, cx);
+        self.recorded = self.form(cx);
         // Others' edits are not saved here yet.
         self.mark_dirty(cx);
     }

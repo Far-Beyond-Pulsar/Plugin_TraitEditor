@@ -65,11 +65,15 @@ impl BuiltinEditorProvider for TraitEditorBuiltinProvider {
     fn create_editor(
         &self,
         file_path: PathBuf,
-        _editor_context: &EditorContext,
+        editor_context: &EditorContext,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Arc<dyn PanelView>, PluginError> {
-        let panel = cx.new(|cx| TraitEditor::open(file_path, window, cx));
+        let panel = cx.new(|cx| {
+            let editor = TraitEditor::open(file_path, window, cx);
+            editor.set_undo_service(&editor_context.services.undo);
+            editor
+        });
         Ok(Arc::new(panel))
     }
 }
