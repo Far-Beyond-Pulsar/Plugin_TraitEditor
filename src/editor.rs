@@ -1,11 +1,14 @@
+mod history;
 mod shared;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gpui::{prelude::*, *};
+use history::TraitEdit;
+use plugin_editor_api::{undo::lock, EditorMenu, EditorMenuStrip, Redo, SharedHistory, Undo};
 use rust_i18n::t;
-use shared::{loaded_key, SHARED_FIELDS};
+use shared::{loaded_key, SharedTrait, SHARED_FIELDS};
 use ui::{
     button::{Button, ButtonVariants},
     collab::{share_model, ModelShare},
@@ -60,24 +63,17 @@ impl MethodDraft {
         let mut used = HashSet::new();
         Self {
             key,
-            name: field_input(window, cx, &method.name, "method_name"),
-            return_type: field_input(
-                window,
-                cx,
+            name: Field::MethodName.input(&method.name, window, cx),
+            return_type: Field::ReturnType.input(
                 &format_type_ref(&method.signature.return_type),
-                &t!("TraitEditor.Placeholder.ReturnType"),
-            ),
-            doc: multiline_input(
                 window,
                 cx,
-                method.doc.as_deref().unwrap_or_default(),
-                &t!("TraitEditor.Placeholder.MethodDoc"),
             ),
-            default_body: multiline_input(
-                window,
-                cx,
+            doc: Field::MethodDoc.input(method.doc.as_deref().unwrap_or_default(), window, cx),
+            default_body: Field::DefaultBody.input(
                 method.default_body.as_deref().unwrap_or_default(),
-                &t!("TraitEditor.Placeholder.DefaultBody"),
+                window,
+                cx,
             ),
             params: method
                 .signature
@@ -110,13 +106,8 @@ impl ParameterDraft {
     ) -> Self {
         Self {
             key,
-            name: field_input(window, cx, &param.name, "parameter"),
-            type_ref: field_input(
-                window,
-                cx,
-                &format_type_ref(&param.type_ref),
-                &t!("TraitEditor.Placeholder.ParameterType"),
-            ),
+            name: Field::ParameterName.input(&param.name, window, cx),
+            type_ref: Field::ParameterType.input(&format_type_ref(&param.type_ref), window, cx),
         }
     }
 }
@@ -136,6 +127,10 @@ pub struct TraitEditor {
     /// Everything in `meta` (`builtin`, `contractVersion`, ...) round-trips.
     meta: serde_json::Value,
     methods: Vec<MethodDraft>,
+    /// The edits made here, offered to the host's undo.
+    history: SharedHistory<TraitEdit>,
+    /// The form as it was after the last edit in `history`, or another's.
+    recorded: SharedTrait,
     dirty: bool,
     load_error: Option<String>,
     save_status: Option<Result<(), String>>,
@@ -171,13 +166,27 @@ impl TraitEditor {
             Ok(asset) => (asset, None),
             Err(error) => (empty_asset(&self.file_path), Some(error)),
         };
+        self.replace(asset, load_error, window, cx);
+        cx.notify();
+    }
+
+    /// Start over with `asset`, with nothing to undo.
+    fn replace(
+        &mut self,
+        asset: TraitAsset,
+        load_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let share = self.share.take();
+        // The dock and the host may hold these already.
         let focus_handle = self.focus_handle.clone();
+        let history = self.history.clone();
         *self = Self::from_asset(self.file_path.clone(), asset, load_error, window, cx);
         self.share = share;
-        // The dock may hold the handle already.
         self.focus_handle = focus_handle;
-        cx.notify();
+        lock(&history).clear();
+        self.history = history;
     }
 
     pub(super) fn is_loading(&self) -> bool {
@@ -193,39 +202,20 @@ impl TraitEditor {
     ) -> Self {
         let read_only = engine_fs::virtual_fs::mount_of(&file_path);
         let mut used = HashSet::new();
-        Self {
+        let mut editor = Self {
             share: None,
             loading: None,
             file_path,
             focus_handle: cx.focus_handle(),
-            name: field_input(
-                window,
-                cx,
-                &asset.name,
-                &t!("TraitEditor.Placeholder.RustTypeName"),
-            ),
-            display_name: field_input(
-                window,
-                cx,
-                &asset.display_name,
-                &t!("TraitEditor.DisplayName"),
-            ),
-            description: multiline_input(
-                window,
-                cx,
+            name: Field::RustName.input(&asset.name, window, cx),
+            display_name: Field::DisplayName.input(&asset.display_name, window, cx),
+            description: Field::Description.input(
                 asset.description.as_deref().unwrap_or_default(),
-                &t!("TraitEditor.Placeholder.Description"),
+                window,
+                cx,
             ),
             id: asset.id.clone(),
-            supertraits: multiline_input(
-                window,
-                cx,
-                &asset.supertraits.join(
-                    "
-",
-                ),
-                &t!("TraitEditor.Placeholder.Supertraits"),
-            ),
+            supertraits: Field::Supertraits.input(&asset.supertraits.join("\n"), window, cx),
             meta: asset.meta.clone(),
             methods: asset
                 .methods
@@ -242,8 +232,15 @@ impl TraitEditor {
             save_status: read_only.map(|mount| {
                 Err(t!("TraitEditor.Error.ReadOnly", mount = mount.to_string()).to_string())
             }),
-        }
+            history: Default::default(),
+            recorded: Default::default(),
+        };
+        editor.recorded = editor.form(cx);
+        editor
     }
+
+    // Each of these takes the keys from the text field that had them, which may
+    // be gone: Undo is to act on the edit just made.
 
     fn add_method(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let method = TraitMethod {
@@ -258,7 +255,8 @@ impl TraitEditor {
         let key = uuid::Uuid::new_v4().to_string();
         self.methods
             .push(MethodDraft::from_asset(&method, key, window, cx));
-        self.mark_dirty(cx);
+        self.record("TraitEditor.Undo.AddMethod", None, cx);
+        self.focus_handle.focus(window, cx);
     }
 
     fn add_parameter(&mut self, method_index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -273,14 +271,16 @@ impl TraitEditor {
                 window,
                 cx,
             ));
-            self.mark_dirty(cx);
+            self.record("TraitEditor.Undo.AddParameter", None, cx);
+            self.focus_handle.focus(window, cx);
         }
     }
 
-    fn remove_method(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn remove_method(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index < self.methods.len() {
             self.methods.remove(index);
-            self.mark_dirty(cx);
+            self.record("TraitEditor.Undo.RemoveMethod", None, cx);
+            self.focus_handle.focus(window, cx);
         }
     }
 
@@ -288,12 +288,14 @@ impl TraitEditor {
         &mut self,
         method_index: usize,
         parameter_index: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(method) = self.methods.get_mut(method_index) {
             if parameter_index < method.params.len() {
                 method.params.remove(parameter_index);
-                self.mark_dirty(cx);
+                self.record("TraitEditor.Undo.RemoveParameter", None, cx);
+                self.focus_handle.focus(window, cx);
             }
         }
     }
@@ -449,6 +451,7 @@ impl TraitEditor {
                 // What was typed meanwhile is not in the file.
                 if result.is_ok() && editor.build_asset(cx).ok().as_ref() == Some(&asset) {
                     editor.dirty = false;
+                    lock(&editor.history).mark_saved();
                 }
                 editor.save_status = Some(result);
                 cx.notify();
@@ -459,10 +462,7 @@ impl TraitEditor {
 
     fn reset_to_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let asset = empty_asset(&self.file_path);
-        let file_path = self.file_path.clone();
-        let share = self.share.take();
-        *self = Self::from_asset(file_path, asset, None, window, cx);
-        self.share = share;
+        self.replace(asset, None, window, cx);
         self.dirty = true;
         cx.notify();
     }
@@ -523,6 +523,16 @@ impl Render for TraitEditor {
             .primary()
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
 
+        let edit_menu = EditorMenuStrip::new("trait-editor-menus")
+            .menu(
+                EditorMenu::new(t!("TraitEditor.Edit").to_string()).undo_redo(
+                    t!("TraitEditor.Undo").to_string(),
+                    t!("TraitEditor.Redo").to_string(),
+                    Some(self.history.clone() as _),
+                ),
+            )
+            .action_context(self.focus_handle.clone());
+
         let load_error = self.load_error.clone();
         let save_status = self.save_status.clone();
         let editor = v_flex()
@@ -550,7 +560,7 @@ impl Render for TraitEditor {
                                     .child(self.file_path.to_string_lossy().to_string()),
                             ),
                     )
-                    .child(save_button),
+                    .child(h_flex().gap_2().child(edit_menu).child(save_button)),
             )
             .when_some(load_error, |element, error| {
                 element.child(
@@ -614,8 +624,8 @@ impl Render for TraitEditor {
                         let remove = Button::new(format!("remove-method-{method_index}"))
                             .label(t!("TraitEditor.Remove").to_string())
                             .danger()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_method(method_index, cx)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove_method(method_index, window, cx)
                             }));
                         let add_parameter = Button::new(format!("add-param-{method_index}"))
                             .label(t!("TraitEditor.AddParameter").to_string())
@@ -667,10 +677,11 @@ impl Render for TraitEditor {
                                             ))
                                             .label("×")
                                             .ghost()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.remove_parameter(
                                                     method_index,
                                                     parameter_index,
+                                                    window,
                                                     cx,
                                                 )
                                             }));
@@ -719,27 +730,58 @@ impl Render for TraitEditor {
             .size_full()
             .bg(theme.sidebar)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &Undo, window, cx| {
+                this.step_or_leave_to_field(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| {
+                this.step_or_leave_to_field(true, window, cx)
+            }))
             .child(editor)
             .into_any_element()
     }
 }
 
-fn field_input(
-    window: &mut Window,
-    cx: &mut Context<TraitEditor>,
-    value: &str,
-    placeholder: &str,
-) -> Entity<InputState> {
-    create_input(window, cx, value, placeholder, false)
+/// A field of the form.
+#[derive(Clone, Copy)]
+enum Field {
+    RustName,
+    DisplayName,
+    Description,
+    Supertraits,
+    MethodName,
+    ReturnType,
+    MethodDoc,
+    DefaultBody,
+    ParameterName,
+    ParameterType,
 }
 
-fn multiline_input(
-    window: &mut Window,
-    cx: &mut Context<TraitEditor>,
-    value: &str,
-    placeholder: &str,
-) -> Entity<InputState> {
-    create_input(window, cx, value, placeholder, true)
+impl Field {
+    /// An input for this field, with nothing to undo in it.
+    fn input(
+        self,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<TraitEditor>,
+    ) -> Entity<InputState> {
+        let placeholder = match self {
+            Self::RustName => t!("TraitEditor.Placeholder.RustTypeName"),
+            Self::DisplayName => t!("TraitEditor.DisplayName"),
+            Self::Description => t!("TraitEditor.Placeholder.Description"),
+            Self::Supertraits => t!("TraitEditor.Placeholder.Supertraits"),
+            Self::MethodName => "method_name".into(),
+            Self::ReturnType => t!("TraitEditor.Placeholder.ReturnType"),
+            Self::MethodDoc => t!("TraitEditor.Placeholder.MethodDoc"),
+            Self::DefaultBody => t!("TraitEditor.Placeholder.DefaultBody"),
+            Self::ParameterName => "parameter".into(),
+            Self::ParameterType => t!("TraitEditor.Placeholder.ParameterType"),
+        };
+        let multiline = matches!(
+            self,
+            Self::Description | Self::Supertraits | Self::MethodDoc | Self::DefaultBody
+        );
+        create_input(window, cx, value, &placeholder, multiline)
+    }
 }
 
 fn create_input(
@@ -759,12 +801,9 @@ fn create_input(
             state
         }
     });
-    cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-        if matches!(
-            event,
-            InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
-        ) {
-            this.mark_dirty(cx);
+    cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            this.record("TraitEditor.Undo.EditText", Some(input.entity_id()), cx);
         }
     })
     .detach();
