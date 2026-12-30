@@ -15,9 +15,9 @@ use ui::{
     dock::{Panel, PanelEvent, PanelState},
     h_flex,
     input::{InputEvent, InputState, TextInput},
-    v_flex, ActiveTheme, Disableable,
+    v_flex, ActiveTheme, Disableable, Sizable,
 };
-use ui_common::document_io;
+use ui_common::{chrome, document_io};
 use ui_types_common::{
     validate_name, MethodParam, MethodSignature, TraitAsset, TraitMethod, TypeKind, TypeRef,
 };
@@ -520,6 +520,7 @@ impl Render for TraitEditor {
                 t!("TraitEditor.Save").to_string()
             })
             .disabled(self.load_error.is_some())
+            .small()
             .primary()
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
 
@@ -535,32 +536,32 @@ impl Render for TraitEditor {
 
         let load_error = self.load_error.clone();
         let save_status = self.save_status.clone();
+        let toolbar = chrome::toolbar(cx)
+            .child(edit_menu)
+            .child(div().flex_1())
+            .child(save_button);
         let editor = v_flex()
-            .size_full()
+            .id("trait-page")
+            .flex_1()
+            .min_h_0()
             .gap_4()
             .p_4()
             .overflow_y_scroll()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
+                v_flex()
+                    .gap_1()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(t!("TraitEditor.Heading").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.file_path.to_string_lossy().to_string()),
-                            ),
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("TraitEditor.Heading").to_string()),
                     )
-                    .child(h_flex().gap_2().child(edit_menu).child(save_button)),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(self.file_path.to_string_lossy().to_string()),
+                    ),
             )
             .when_some(load_error, |element, error| {
                 element.child(
@@ -623,12 +624,14 @@ impl Render for TraitEditor {
                     .map(|(method_index, method)| {
                         let remove = Button::new(format!("remove-method-{method_index}"))
                             .label(t!("TraitEditor.Remove").to_string())
+                            .small()
                             .danger()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_method(method_index, window, cx)
                             }));
                         let add_parameter = Button::new(format!("add-param-{method_index}"))
                             .label(t!("TraitEditor.AddParameter").to_string())
+                            .small()
                             .ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.add_parameter(method_index, window, cx)
@@ -708,6 +711,7 @@ impl Render for TraitEditor {
             .child(
                 Button::new("add-method")
                     .label(t!("TraitEditor.AddMethod").to_string())
+                    .small()
                     .on_click(cx.listener(|this, _, window, cx| this.add_method(window, cx))),
             )
             .when_some(save_status, |element, result| {
@@ -736,7 +740,7 @@ impl Render for TraitEditor {
             .on_action(cx.listener(|this, _: &Redo, window, cx| {
                 this.step_or_leave_to_field(true, window, cx)
             }))
-            .child(editor)
+            .child(v_flex().size_full().child(toolbar).child(editor))
             .into_any_element()
     }
 }
