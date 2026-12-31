@@ -137,8 +137,12 @@ fn check(file: &AssetFile, text: &str) -> Result<CheckedAsset, String> {
 
     let mut problems = Vec::new();
     let held = held_id(file);
+    asset.id = asset.id.filter(|id| !blank(id));
     match (&asset.id, held) {
-        (None, held) => asset.id = held,
+        // As a save in the editor gives one: a trait is known by it.
+        (None, held) => {
+            asset.id = held.or_else(|| Some(uuid::Uuid::new_v4().to_string()));
+        }
         (Some(id), Some(held)) if *id != held => problems.push(AssetProblem {
             level: ProblemLevel::Warning,
             at: "/id".to_owned(),
@@ -216,6 +220,7 @@ mod tests {
         let checked = check(&folder.file(), &example.to_string()).unwrap();
         assert_eq!(checked.problems, []);
         let mut kept: Value = serde_json::from_str(&checked.text).unwrap();
+        assert!(kept.as_object_mut().unwrap().remove("id").is_some());
         assert_eq!(
             kept.as_object_mut().unwrap().remove("meta"),
             Some(json!({}))
@@ -294,6 +299,33 @@ mod tests {
         let checked = check(&file, &value.to_string()).unwrap();
         assert!(checked.works());
         assert_eq!(checked.problems[0].at, "/id");
+    }
+
+    #[test]
+    fn a_trait_that_has_no_id_gets_one() {
+        let folder = Folder::new("new_id");
+        let file = folder.file();
+        let id = |value: &Value| {
+            let checked = check(&file, &value.to_string()).unwrap();
+            assert_eq!(checked.problems, []);
+            let kept: Value = serde_json::from_str(&checked.text).unwrap();
+            kept["id"].as_str().unwrap().to_owned()
+        };
+        let mut value = described_example();
+        assert!(value.get("id").is_none());
+        // Without a file, and with one that has none either.
+        let first = id(&value);
+        std::fs::write(&file.path, value.to_string()).unwrap();
+        let second = id(&value);
+        assert!(!first.is_empty() && !second.is_empty());
+        assert_ne!(first, second, "each trait has its own");
+        value["id"] = json!(" ");
+        assert!(!id(&value).trim().is_empty());
+
+        // The one it got stays.
+        value["id"] = json!(first);
+        std::fs::write(&file.path, value.to_string()).unwrap();
+        assert_eq!(id(&described_example()), first);
     }
 
     #[gpui::test]
