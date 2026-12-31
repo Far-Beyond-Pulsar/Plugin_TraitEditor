@@ -13,6 +13,7 @@ use ui::dock::PanelView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+mod assistant;
 mod editor;
 mod examples;
 
@@ -97,6 +98,8 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "com.pulsar.trait-editor",
         create: || Arc::new(TraitEditorBuiltinProvider),
     });
+    // Reading and writing the file type with the asset tools.
+    p.add(assistant::format(p.origin()));
 }
 
 /// The type editor is also useful to project validation and plugin callers.

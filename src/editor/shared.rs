@@ -9,15 +9,18 @@ use serde::{Deserialize, Serialize};
 use ui::collab::SharedModel;
 use ui::input::InputState;
 
-use super::{input_value, Field, MethodDraft, ParameterDraft, TraitEditor};
+use ui_types_common::TraitAsset;
 
-/// What replicates: everything the form edits (`meta` is not edited).
+use super::{format_type_ref, input_value, Field, MethodDraft, ParameterDraft, TraitEditor};
+
+/// What replicates: everything a save writes.
 pub(super) const SHARED_FIELDS: &[&str] = &[
     "name",
     "display_name",
     "description",
     "supertraits",
     "id",
+    "meta",
     "methods/**",
 ];
 
@@ -28,6 +31,10 @@ pub(super) struct SharedTrait {
     pub(super) description: String,
     pub(super) supertraits: String,
     pub(super) id: Option<String>,
+    /// As text: only the asset tools change it, and then as a whole. `None` in
+    /// a [`form`](TraitEditor::form), which does not show it.
+    #[serde(default)]
+    pub(super) meta: Option<String>,
     pub(super) methods: Vec<SharedMethod>,
 }
 
@@ -61,6 +68,40 @@ pub(super) fn loaded_key(name: &str, used: &mut HashSet<String>) -> String {
     key
 }
 
+/// The form of `asset`, with the identities that its methods and parameters have
+/// in `held`, by their names.
+pub(super) fn form_of(asset: &TraitAsset, held: &SharedTrait) -> SharedTrait {
+    let new = || uuid::Uuid::new_v4().to_string();
+    let methods = asset.methods.iter().map(|method| {
+        let old = held.methods.iter().find(|old| old.name == method.name);
+        let params = method.signature.params.iter().map(|parameter| {
+            let old = old.and_then(|old| old.params.iter().find(|old| old.name == parameter.name));
+            SharedParameter {
+                id: old.map_or_else(new, |old| old.id.clone()),
+                name: parameter.name.clone(),
+                type_ref: format_type_ref(&parameter.type_ref),
+            }
+        });
+        SharedMethod {
+            id: old.map_or_else(new, |old| old.id.clone()),
+            name: method.name.clone(),
+            return_type: format_type_ref(&method.signature.return_type),
+            doc: method.doc.clone().unwrap_or_default(),
+            default_body: method.default_body.clone().unwrap_or_default(),
+            params: params.collect(),
+        }
+    });
+    SharedTrait {
+        name: asset.name.clone(),
+        display_name: asset.display_name.clone(),
+        description: asset.description.clone().unwrap_or_default(),
+        supertraits: asset.supertraits.join("\n"),
+        id: None,
+        meta: None,
+        methods: methods.collect(),
+    }
+}
+
 /// How [`TraitEditor::show`] brings a field to its new text.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Show {
@@ -91,11 +132,12 @@ fn set_text(
 }
 
 impl TraitEditor {
-    /// What undo covers: the form without the trait's id, which a save gives
-    /// and nothing takes back.
+    /// What the form shows: neither the trait's id nor its `meta`, which undo
+    /// keeps apart ([`Kept`](super::history::Kept)).
     pub(super) fn form(&self, cx: &App) -> SharedTrait {
         SharedTrait {
             id: None,
+            meta: None,
             ..self.shared_trait(cx)
         }
     }
@@ -107,6 +149,7 @@ impl TraitEditor {
             description: input_value(&self.description, cx),
             supertraits: input_value(&self.supertraits, cx),
             id: self.id.clone(),
+            meta: Some(self.meta.to_string()),
             methods: self
                 .methods
                 .iter()
@@ -268,6 +311,10 @@ impl SharedModel for TraitEditor {
         // Typing not noted yet is an edit made here.
         self.record("TraitEditor.Undo.EditText", None, cx);
         self.id = shared.id.clone();
+        let meta = shared.meta.as_deref().map(serde_json::from_str);
+        if let Some(Ok(meta)) = meta {
+            self.meta = meta;
+        }
         self.show(shared, Show::InPlace, window, cx);
         self.recorded = self.form(cx);
         // Others' edits are not saved here yet.

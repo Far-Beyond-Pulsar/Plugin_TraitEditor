@@ -2,11 +2,14 @@ mod history;
 mod shared;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{prelude::*, *};
-use history::TraitEdit;
-use plugin_editor_api::{undo::lock, EditorMenu, EditorMenuStrip, Redo, SharedHistory, Undo};
+use history::{Kept, TraitEdit};
+use plugin_editor_api::{
+    track_asset, undo::lock, EditorMenu, EditorMenuStrip, EditsAsset, OpenAssetState, Redo,
+    SharedHistory, Undo,
+};
 use rust_i18n::t;
 use shared::{loaded_key, SharedTrait, SHARED_FIELDS};
 use ui::{
@@ -138,6 +141,9 @@ pub struct TraitEditor {
     /// The file being read. The fields are not shown until it is, so nothing
     /// can be typed that reading it would replace, or saved over it.
     loading: Option<Task<()>>,
+    /// What the asset tools gave the form to hold, until its window takes it:
+    /// the fields cannot be made without one.
+    replacing: Option<TraitAsset>,
 }
 
 impl TraitEditor {
@@ -145,6 +151,13 @@ impl TraitEditor {
         let empty = empty_asset(file_path.as_path());
         let mut editor = Self::from_asset(file_path.clone(), empty, None, window, cx);
         editor.share = Some(share_model(SHARED_FIELDS, window, cx));
+        track_asset(cx);
+        cx.observe_in(&cx.entity(), window, |this, _, window, cx| {
+            if let Some(asset) = this.replacing.take() {
+                this.take_asset(asset, window, cx);
+            }
+        })
+        .detach();
         editor.loading = Some(document_io::read_in(
             window,
             cx,
@@ -205,6 +218,7 @@ impl TraitEditor {
         let mut editor = Self {
             share: None,
             loading: None,
+            replacing: None,
             file_path,
             focus_handle: cx.focus_handle(),
             name: Field::RustName.input(&asset.name, window, cx),
@@ -306,116 +320,67 @@ impl TraitEditor {
         cx.notify();
     }
 
+    /// What the fields say, as it is saved. `Err` when it cannot be.
     fn build_asset(&self, cx: &App) -> Result<TraitAsset, String> {
-        let name = input_value(&self.name, cx).trim().to_owned();
-        let display_name = input_value(&self.display_name, cx).trim().to_owned();
-        let description = input_value(&self.description, cx).trim().to_owned();
-        validate_name(&name).map_err(|error| error.to_string())?;
-        if display_name.is_empty() {
-            return Err(t!("TraitEditor.Error.DisplayNameEmpty").to_string());
-        }
+        tidy(self.typed_asset(cx))
+    }
 
-        let mut method_names = std::collections::HashSet::new();
-        let mut methods = Vec::with_capacity(self.methods.len());
-        for (method_index, method) in self.methods.iter().enumerate() {
-            let method_name = input_value(&method.name, cx).trim().to_owned();
-            validate_name(&method_name).map_err(|error| {
-                t!(
-                    "TraitEditor.Error.Method",
-                    number = method_index + 1,
-                    error = error.to_string()
-                )
-                .to_string()
-            })?;
-            if !method_names.insert(method_name.clone()) {
-                return Err(t!("TraitEditor.Error.DuplicateMethod", name = method_name).to_string());
-            }
-
-            let mut parameter_names = std::collections::HashSet::new();
-            let mut params = Vec::with_capacity(method.params.len());
-            for (param_index, parameter) in method.params.iter().enumerate() {
-                let parameter_name = input_value(&parameter.name, cx).trim().to_owned();
-                validate_name(&parameter_name).map_err(|error| {
-                    t!(
-                        "TraitEditor.Error.ParameterName",
-                        method = method_name,
-                        number = param_index + 1,
-                        error = error.to_string()
-                    )
-                    .to_string()
-                })?;
-                if !parameter_names.insert(parameter_name.clone()) {
-                    return Err(t!(
-                        "TraitEditor.Error.DuplicateParameter",
-                        parameter = parameter_name,
-                        method = method_name
-                    )
-                    .to_string());
-                }
-                let type_ref =
-                    parse_type_ref(&input_value(&parameter.type_ref, cx)).map_err(|error| {
-                        t!(
-                            "TraitEditor.Error.ParameterType",
-                            method = method_name,
-                            parameter = parameter_name,
-                            error = error
-                        )
-                        .to_string()
-                    })?;
-                params.push(MethodParam {
-                    name: parameter_name,
-                    type_ref,
-                });
-            }
-
-            let return_type =
-                parse_type_ref(&input_value(&method.return_type, cx)).map_err(|error| {
-                    t!(
-                        "TraitEditor.Error.ReturnType",
-                        method = method_name,
-                        error = error
-                    )
-                    .to_string()
-                })?;
-            let doc = non_empty(input_value(&method.doc, cx));
-            let default_body = non_empty(input_value(&method.default_body, cx));
-            methods.push(TraitMethod {
-                name: method_name,
-                signature: MethodSignature {
-                    params,
-                    return_type,
-                },
-                default_body,
-                doc,
-            });
-        }
-
-        let supertraits: Vec<String> = input_value(&self.supertraits, cx)
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let asset = TraitAsset {
-            schema_version: 1,
-            type_kind: TypeKind::Trait,
-            id: Some(
-                self.id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            ),
-            name,
-            display_name,
-            description: non_empty(description),
-            supertraits,
-            methods,
-            meta: if self.meta.is_object() {
-                self.meta.clone()
-            } else {
-                serde_json::Value::Object(Default::default())
+    /// What the fields say, also when it is no trait yet.
+    fn typed_asset(&self, cx: &App) -> TraitAsset {
+        // A type as typed: `settle` reads it.
+        let typed = |input: &Entity<InputState>| TypeRef::path(input_value(input, cx));
+        let methods = self.methods.iter().map(|method| TraitMethod {
+            name: input_value(&method.name, cx),
+            signature: MethodSignature {
+                params: method
+                    .params
+                    .iter()
+                    .map(|parameter| MethodParam {
+                        name: input_value(&parameter.name, cx),
+                        type_ref: typed(&parameter.type_ref),
+                    })
+                    .collect(),
+                return_type: typed(&method.return_type),
             },
+            default_body: Some(input_value(&method.default_body, cx)),
+            doc: Some(input_value(&method.doc, cx)),
+        });
+        settle(TraitAsset {
+            schema_version: ui_types_common::TRAIT_SCHEMA_VERSION,
+            type_kind: TypeKind::Trait,
+            id: self.id.clone(),
+            name: input_value(&self.name, cx),
+            display_name: input_value(&self.display_name, cx),
+            description: Some(input_value(&self.description, cx)),
+            supertraits: input_value(&self.supertraits, cx)
+                .lines()
+                .map(str::to_owned)
+                .collect(),
+            methods: methods.collect(),
+            meta: self.meta.clone(),
+        })
+    }
+
+    /// Hold `asset` instead of what the form has, as one step of undo, and save
+    /// it.
+    fn take_asset(&mut self, asset: TraitAsset, window: &mut Window, cx: &mut Context<Self>) {
+        // Typing not noted yet is an edit of its own.
+        self.record("TraitEditor.Undo.EditText", None, cx);
+        // What keeps its name keeps its fields, and others' carets in them.
+        let form = shared::form_of(&asset, &self.recorded);
+        let before = Kept {
+            // An id the first save gives is not taken back.
+            id: self.id.clone().or_else(|| asset.id.clone()),
+            meta: std::mem::replace(&mut self.meta, asset.meta.clone()),
         };
-        Ok(asset)
+        self.id = asset.id.clone();
+        self.show(form, shared::Show::Anew, window, cx);
+        let after = Kept {
+            id: asset.id,
+            meta: asset.meta,
+        };
+        self.record_replaced(before, after, cx);
+        self.save(cx);
     }
 
     /// Check the fields against the project's types and write them, off the UI
@@ -432,7 +397,12 @@ impl TraitEditor {
             return;
         }
         let asset = match self.build_asset(cx) {
-            Ok(asset) => asset,
+            Ok(mut asset) => {
+                asset
+                    .id
+                    .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+                asset
+            }
             Err(error) => {
                 self.save_status = Some(Err(error));
                 cx.notify();
@@ -465,6 +435,44 @@ impl TraitEditor {
         self.replace(asset, None, window, cx);
         self.dirty = true;
         cx.notify();
+    }
+}
+
+/// How the asset tools read and replace an open trait.
+impl EditsAsset for TraitEditor {
+    fn asset_path(&self) -> Option<&Path> {
+        Some(&self.file_path)
+    }
+
+    fn asset_state(&self, cx: &App) -> OpenAssetState {
+        if self.is_loading() {
+            return OpenAssetState::Reading;
+        }
+        if let Some(why) = &self.load_error {
+            return OpenAssetState::Unreadable(why.clone());
+        }
+        match crate::assistant::text_of(&self.typed_asset(cx)) {
+            Ok(text) => OpenAssetState::Ready {
+                text,
+                saved: !self.dirty && self.replacing.is_none(),
+                // A trait served read-only says so before anything is saved.
+                save_failed: match &self.save_status {
+                    Some(Err(why)) if self.dirty => Some(why.clone()),
+                    _ => None,
+                },
+            },
+            Err(why) => OpenAssetState::Unreadable(why),
+        }
+    }
+
+    fn replace_asset(&mut self, text: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.is_loading() || self.load_error.is_some() {
+            return Err("its editor has not read it".to_owned());
+        }
+        let asset = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        self.replacing = Some(tidy(asset)?);
+        cx.notify();
+        Ok(())
     }
 }
 
@@ -884,6 +892,104 @@ fn format_type_ref(type_ref: &TypeRef) -> String {
     }
 }
 
+/// `asset` as a save writes it: names and texts without the space around them,
+/// and each type as its text says. What is wrong in it stays.
+fn settle(mut asset: TraitAsset) -> TraitAsset {
+    let trim = |text: &mut String| *text = text.trim().to_owned();
+    let read = |type_ref: &mut TypeRef| {
+        if let Ok(read) = parse_type_ref(&format_type_ref(type_ref)) {
+            *type_ref = read;
+        }
+    };
+    trim(&mut asset.name);
+    trim(&mut asset.display_name);
+    asset.description = asset.description.and_then(non_empty);
+    asset.supertraits.iter_mut().for_each(trim);
+    asset.supertraits.retain(|line| !line.is_empty());
+    for method in &mut asset.methods {
+        trim(&mut method.name);
+        for parameter in &mut method.signature.params {
+            trim(&mut parameter.name);
+            read(&mut parameter.type_ref);
+        }
+        read(&mut method.signature.return_type);
+        method.doc = method.doc.take().and_then(non_empty);
+        method.default_body = method.default_body.take().and_then(non_empty);
+    }
+    if asset.meta.is_null() {
+        asset.meta = serde_json::Value::Object(Default::default());
+    }
+    asset
+}
+
+/// [`settle`], and `Err` when that is no trait that can be saved.
+pub(crate) fn tidy(asset: TraitAsset) -> Result<TraitAsset, String> {
+    let asset = settle(asset);
+    validate_name(&asset.name).map_err(|error| error.to_string())?;
+    if asset.display_name.is_empty() {
+        return Err(t!("TraitEditor.Error.DisplayNameEmpty").to_string());
+    }
+
+    let mut method_names = HashSet::new();
+    for (method_index, method) in asset.methods.iter().enumerate() {
+        validate_name(&method.name).map_err(|error| {
+            t!(
+                "TraitEditor.Error.Method",
+                number = method_index + 1,
+                error = error.to_string()
+            )
+            .to_string()
+        })?;
+        if !method_names.insert(method.name.clone()) {
+            return Err(t!(
+                "TraitEditor.Error.DuplicateMethod",
+                name = method.name.clone()
+            )
+            .to_string());
+        }
+
+        let mut parameter_names = HashSet::new();
+        for (param_index, parameter) in method.signature.params.iter().enumerate() {
+            validate_name(&parameter.name).map_err(|error| {
+                t!(
+                    "TraitEditor.Error.ParameterName",
+                    method = method.name.clone(),
+                    number = param_index + 1,
+                    error = error.to_string()
+                )
+                .to_string()
+            })?;
+            if !parameter_names.insert(parameter.name.clone()) {
+                return Err(t!(
+                    "TraitEditor.Error.DuplicateParameter",
+                    parameter = parameter.name.clone(),
+                    method = method.name.clone()
+                )
+                .to_string());
+            }
+            parse_type_ref(&format_type_ref(&parameter.type_ref)).map_err(|error| {
+                t!(
+                    "TraitEditor.Error.ParameterType",
+                    method = method.name.clone(),
+                    parameter = parameter.name.clone(),
+                    error = error
+                )
+                .to_string()
+            })?;
+        }
+
+        parse_type_ref(&format_type_ref(&method.signature.return_type)).map_err(|error| {
+            t!(
+                "TraitEditor.Error.ReturnType",
+                method = method.name.clone(),
+                error = error
+            )
+            .to_string()
+        })?;
+    }
+    Ok(asset)
+}
+
 fn non_empty(value: String) -> Option<String> {
     let value = value.trim().to_owned();
     (!value.is_empty()).then_some(value)
@@ -902,7 +1008,7 @@ fn write_trait(path: &std::path::Path, asset: &TraitAsset) -> Result<(), String>
         .map_err(|error| t!("TraitEditor.Error.Save", error = error.to_string()).to_string())
 }
 
-fn load_type_index_for_asset(
+pub(crate) fn load_type_index_for_asset(
     file_path: &std::path::Path,
 ) -> Result<ui_types_common::TypeIndex, String> {
     let parent = file_path
