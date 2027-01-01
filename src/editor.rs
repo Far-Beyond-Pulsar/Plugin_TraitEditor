@@ -3,12 +3,16 @@ mod shared;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use gpui::{prelude::*, *};
 use history::TraitEdit;
-use plugin_editor_api::{undo::lock, EditorMenu, EditorMenuStrip, Redo, SharedHistory, Undo};
+use plugin_editor_api::{
+    undo::lock, DocumentId, EditorMenu, EditorMenuStrip, OpenContents, OpenContentsState, Redo,
+    SharedHistory, Undo, UndoService,
+};
 use rust_i18n::t;
-use shared::{loaded_key, SharedTrait, SHARED_FIELDS};
+use shared::{loaded_key, SharedMethod, SharedParameter, SharedTrait, Show, SHARED_FIELDS};
 use ui::{
     button::{Button, ButtonVariants},
     collab::{share_model, ModelShare},
@@ -22,6 +26,8 @@ use ui_common::{chrome, document_io};
 use ui_types_common::{
     validate_name, MethodParam, MethodSignature, TraitAsset, TraitMethod, TypeKind, TypeRef,
 };
+
+use crate::check::{check_references, check_shape, project_traits, Refusal};
 
 struct ParameterDraft {
     /// Identity in shared editing; not saved.
@@ -142,6 +148,10 @@ pub struct TraitEditor {
     /// What the file held when it was last read or written here.
     seen: Seen,
     me: WeakEntity<Self>,
+    /// The window it was last drawn in, which new inputs are made in.
+    window: AnyWindowHandle,
+    /// This editor as tools reach it, once handed over ([`Self::hand_over`]).
+    open: Option<Arc<dyn OpenContents>>,
 }
 
 impl TraitEditor {
@@ -187,12 +197,14 @@ impl TraitEditor {
         cx: &mut Context<Self>,
     ) {
         let share = self.share.take();
+        let open = self.open.take();
         // The dock and the host may hold these already.
         let focus_handle = self.focus_handle.clone();
         let history = self.history.clone();
         let seen = self.seen.clone();
         *self = Self::from_asset(self.file_path.clone(), asset, load_error, window, cx);
         self.share = share;
+        self.open = open;
         self.focus_handle = focus_handle;
         lock(&history).clear();
         self.history = history;
@@ -217,6 +229,8 @@ impl TraitEditor {
             loading: None,
             seen: Seen::default(),
             me: cx.weak_entity(),
+            window: window.window_handle(),
+            open: None,
             file_path,
             focus_handle: cx.focus_handle(),
             name: Field::RustName.input(&asset.name, window, cx),
@@ -318,52 +332,28 @@ impl TraitEditor {
         cx.notify();
     }
 
+    /// The asset a save would write, checked. One without an id gets one.
     fn build_asset(&self, cx: &App) -> Result<TraitAsset, String> {
+        let mut asset = self.draft(cx)?;
+        check_shape(&asset).map_err(shown_refusal)?;
+        asset
+            .id
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+        Ok(asset)
+    }
+
+    /// The form as an asset, not checked. Fails on a type that cannot be read.
+    fn draft(&self, cx: &App) -> Result<TraitAsset, String> {
         let name = input_value(&self.name, cx).trim().to_owned();
         let display_name = input_value(&self.display_name, cx).trim().to_owned();
         let description = input_value(&self.description, cx).trim().to_owned();
-        validate_name(&name).map_err(|error| error.to_string())?;
-        if display_name.is_empty() {
-            return Err(t!("TraitEditor.Error.DisplayNameEmpty").to_string());
-        }
 
-        let mut method_names = std::collections::HashSet::new();
         let mut methods = Vec::with_capacity(self.methods.len());
-        for (method_index, method) in self.methods.iter().enumerate() {
+        for method in &self.methods {
             let method_name = input_value(&method.name, cx).trim().to_owned();
-            validate_name(&method_name).map_err(|error| {
-                t!(
-                    "TraitEditor.Error.Method",
-                    number = method_index + 1,
-                    error = error.to_string()
-                )
-                .to_string()
-            })?;
-            if !method_names.insert(method_name.clone()) {
-                return Err(t!("TraitEditor.Error.DuplicateMethod", name = method_name).to_string());
-            }
-
-            let mut parameter_names = std::collections::HashSet::new();
             let mut params = Vec::with_capacity(method.params.len());
-            for (param_index, parameter) in method.params.iter().enumerate() {
+            for parameter in &method.params {
                 let parameter_name = input_value(&parameter.name, cx).trim().to_owned();
-                validate_name(&parameter_name).map_err(|error| {
-                    t!(
-                        "TraitEditor.Error.ParameterName",
-                        method = method_name,
-                        number = param_index + 1,
-                        error = error.to_string()
-                    )
-                    .to_string()
-                })?;
-                if !parameter_names.insert(parameter_name.clone()) {
-                    return Err(t!(
-                        "TraitEditor.Error.DuplicateParameter",
-                        parameter = parameter_name,
-                        method = method_name
-                    )
-                    .to_string());
-                }
                 let type_ref =
                     parse_type_ref(&input_value(&parameter.type_ref, cx)).map_err(|error| {
                         t!(
@@ -411,11 +401,7 @@ impl TraitEditor {
         let asset = TraitAsset {
             schema_version: 1,
             type_kind: TypeKind::Trait,
-            id: Some(
-                self.id
-                    .clone()
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
-            ),
+            id: self.id.clone(),
             name,
             display_name,
             description: non_empty(description),
@@ -491,12 +477,204 @@ impl TraitEditor {
         )
     }
 
+    /// Hand this editor to tools ([`UndoService::register_contents`]). The
+    /// history is handed over by [`Self::set_undo_service`].
+    pub(crate) fn hand_over(&mut self, service: &UndoService, cx: &mut Context<Self>) {
+        let open = self.open.get_or_insert_with(|| {
+            Arc::new(Handle {
+                editor: cx.weak_entity(),
+            })
+        });
+        service.register_contents(&DocumentId::for_path(&self.file_path), open);
+    }
+
+    /// The text of the form, as a save writes it.
+    fn contents(&self, cx: &App) -> Result<String, String> {
+        if self.is_loading() {
+            return Err("the editor is still reading the file; try again".to_owned());
+        }
+        if let Some(error) = &self.load_error {
+            return Err(format!("the editor could not read the file: {error}"));
+        }
+        let mut asset = self
+            .draft(cx)
+            .map_err(|error| format!("the form in the open editor cannot be read yet: {error}"))?;
+        if !asset.meta.is_object() {
+            asset.meta = serde_json::Value::Object(Default::default());
+        }
+        serde_json::to_string_pretty(&asset).map_err(|error| error.to_string())
+    }
+
+    /// Put `contents` in place of the form's, unsaved and as one step of Undo,
+    /// if the form still holds `expected`.
+    fn replace_contents(
+        &mut self,
+        expected: &str,
+        contents: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.contents(cx)? != expected {
+            return Err("the file has changed in its editor since it was read".to_owned());
+        }
+        let asset: TraitAsset =
+            serde_json::from_str(contents).map_err(|error| format!("contents: {error}"))?;
+        let focused = self.focus_handle.contains_focused(window, cx);
+        // Typing not noted yet is a step of its own.
+        self.record("TraitEditor.Undo.EditText", None, cx);
+        let form = self.form_for(&asset, cx);
+        self.show(form, Show::Anew, window, cx);
+        if self.id.is_none() {
+            self.id = asset.id;
+        }
+        self.record("TraitEditor.Undo.ReplaceContents", None, cx);
+        // The input that had the keys may be gone.
+        if focused {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    /// `asset` as the form's texts. A method or parameter that keeps its name
+    /// keeps its identity.
+    fn form_for(&self, asset: &TraitAsset, cx: &App) -> SharedTrait {
+        let new_key = || uuid::Uuid::new_v4().to_string();
+        let methods = asset
+            .methods
+            .iter()
+            .map(|method| {
+                let old = self
+                    .methods
+                    .iter()
+                    .find(|old| input_value(&old.name, cx).trim() == method.name);
+                SharedMethod {
+                    id: old.map_or_else(new_key, |old| old.key.clone()),
+                    name: method.name.clone(),
+                    return_type: format_type_ref(&method.signature.return_type),
+                    doc: method.doc.clone().unwrap_or_default(),
+                    default_body: method.default_body.clone().unwrap_or_default(),
+                    params: method
+                        .signature
+                        .params
+                        .iter()
+                        .map(|param| SharedParameter {
+                            id: old
+                                .and_then(|old| {
+                                    old.params
+                                        .iter()
+                                        .find(|old| input_value(&old.name, cx).trim() == param.name)
+                                })
+                                .map_or_else(new_key, |old| old.key.clone()),
+                            name: param.name.clone(),
+                            type_ref: format_type_ref(&param.type_ref),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        SharedTrait {
+            name: asset.name.clone(),
+            display_name: asset.display_name.clone(),
+            description: asset.description.clone().unwrap_or_default(),
+            supertraits: asset.supertraits.join("\n"),
+            id: None,
+            methods,
+        }
+    }
+
     fn reset_to_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let asset = empty_asset(&self.file_path);
         self.replace(asset, None, window, cx);
         self.dirty = true;
         cx.notify();
     }
+}
+
+/// A trait editor handed to tools.
+struct Handle {
+    editor: WeakEntity<TraitEditor>,
+}
+
+impl OpenContents for Handle {
+    fn state(&self, cx: &mut App) -> Result<OpenContentsState, String> {
+        let editor = self.editor.upgrade().ok_or("the editor has closed")?;
+        let editor = editor.read(cx);
+        Ok(OpenContentsState {
+            text: editor.contents(cx)?,
+            unsaved: editor.dirty,
+        })
+    }
+
+    fn replace(&self, expected: &str, contents: &str, cx: &mut App) -> Result<(), String> {
+        let editor = self.editor.upgrade().ok_or("the editor has closed")?;
+        let window = editor.read(cx).window;
+        window
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.replace_contents(expected, contents, window, cx)
+                })
+            })
+            .map_err(|_| "show the editor's tab, then try again".to_owned())?
+    }
+}
+
+/// A refusal of [`crate::check`], as the form says it.
+fn shown_refusal(refusal: Refusal) -> String {
+    match refusal {
+        Refusal::Name(error) => return error,
+        Refusal::DisplayNameEmpty => t!("TraitEditor.Error.DisplayNameEmpty"),
+        Refusal::MethodName { method, error } => t!(
+            "TraitEditor.Error.Method",
+            number = method + 1,
+            error = error
+        ),
+        Refusal::MethodTwice { name, .. } => {
+            t!("TraitEditor.Error.DuplicateMethod", name = name)
+        }
+        Refusal::ParameterName {
+            name,
+            parameter,
+            error,
+            ..
+        } => t!(
+            "TraitEditor.Error.ParameterName",
+            method = name,
+            number = parameter + 1,
+            error = error
+        ),
+        Refusal::ParameterTwice { name, twice, .. } => t!(
+            "TraitEditor.Error.DuplicateParameter",
+            parameter = twice,
+            method = name
+        ),
+        Refusal::Type {
+            name,
+            parameter: Some((_, parameter)),
+            error,
+            ..
+        } => t!(
+            "TraitEditor.Error.ParameterType",
+            method = name,
+            parameter = parameter,
+            error = error
+        ),
+        Refusal::Type { name, error, .. } => {
+            t!("TraitEditor.Error.ReturnType", method = name, error = error)
+        }
+        Refusal::NameInUse(name) => t!("TraitEditor.Error.NameInUse", name = name),
+        Refusal::SupertraitBlank(_) => t!("TraitEditor.Error.SupertraitBlank"),
+        Refusal::SupertraitTwice { reference, .. } => {
+            t!("TraitEditor.Error.SupertraitTwice", name = reference)
+        }
+        Refusal::NoSuchTrait { reference, .. } => {
+            t!("TraitEditor.Error.NoSuchTrait", name = reference)
+        }
+        Refusal::ExtendsItself { reference, .. } => {
+            t!("TraitEditor.Error.ExtendsItself", name = reference)
+        }
+    }
+    .to_string()
 }
 
 impl EventEmitter<PanelEvent> for TraitEditor {}
@@ -547,6 +725,8 @@ impl Panel for TraitEditor {
 
 impl Render for TraitEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The tab may have moved to another window.
+        self.window = window.window_handle();
         if self.is_loading() {
             return document_io::loading_view(cx);
         }
@@ -936,6 +1116,10 @@ fn non_empty(value: String) -> Option<String> {
 /// not for the UI thread.
 fn write_trait(path: &std::path::Path, asset: &TraitAsset) -> Result<(), String> {
     let index = load_type_index_for_asset(path)?;
+    let project = index_root(path)?;
+    let before = crate::load_trait(path).ok();
+    check_references(asset, before.as_ref(), project_traits(&project).db())
+        .map_err(shown_refusal)?;
     ui_types_common::validate_trait(asset, &index)
         .map_err(|error| t!("TraitEditor.Error.Invalid", error = error.to_string()).to_string())?;
     let bytes = serde_json::to_vec_pretty(asset).map_err(|error| {
@@ -945,9 +1129,8 @@ fn write_trait(path: &std::path::Path, asset: &TraitAsset) -> Result<(), String>
         .map_err(|error| t!("TraitEditor.Error.Save", error = error.to_string()).to_string())
 }
 
-fn load_type_index_for_asset(
-    file_path: &std::path::Path,
-) -> Result<ui_types_common::TypeIndex, String> {
+/// The project folder a trait file belongs to.
+fn index_root(file_path: &std::path::Path) -> Result<PathBuf, String> {
     let parent = file_path
         .parent()
         .ok_or_else(|| t!("TraitEditor.Error.OutsideProject").to_string())?;
@@ -971,6 +1154,13 @@ fn load_type_index_for_asset(
             })
             .unwrap_or(parent)
     };
+    Ok(project_root.to_owned())
+}
+
+pub(crate) fn load_type_index_for_asset(
+    file_path: &std::path::Path,
+) -> Result<ui_types_common::TypeIndex, String> {
+    let project_root = index_root(file_path)?;
     let index_path = project_root.join("type-index").join("index.json");
     match engine_fs::virtual_fs::exists(&index_path) {
         Ok(false) => Ok(ui_types_common::TypeIndex::default()),
