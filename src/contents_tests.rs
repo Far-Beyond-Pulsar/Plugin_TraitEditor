@@ -94,3 +94,19 @@ fn a_newer_file_is_not_replaced() {
     let newer = DOOR.replace("\"schemaVersion\": 1", "\"schemaVersion\": 2");
     assert!(run(dir.path(), &newer, &door()).is_err());
 }
+
+#[test]
+fn an_old_file_can_be_sent_back_as_it_was_read() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let old = r#"{"name": "Door", "display_name": "A door", "visibility": "public",
+        "methods": [], "meta": {"builtin": false}}"#;
+    let mut new: Value = serde_json::from_str(old).expect("JSON");
+    new["description"] = json!("Opens");
+    let checked = run(dir.path(), old, &new).expect("accepted");
+    let written: Value = serde_json::from_str(&checked.text).expect("JSON");
+    assert_eq!(written["displayName"], "A door");
+    assert_eq!(written["meta"], json!({"builtin": false}));
+
+    new.as_object_mut().expect("object").remove("meta");
+    run(dir.path(), old, &new).expect("meta left out is kept");
+}

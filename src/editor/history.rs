@@ -109,7 +109,25 @@ fn find<'a, T: Item>(items: &'a [T], id: &str) -> Option<&'a T> {
     items.iter().find(|item| item.id() == id)
 }
 
+/// The ids of the items that `among` also has, in the order of `items`.
+fn ids_among<'a, T: Item>(items: &'a [T], among: &[T]) -> Vec<&'a str> {
+    items
+        .iter()
+        .map(Item::id)
+        .filter(|id| find(among, id).is_some())
+        .collect()
+}
+
 fn take_items<T: Item>(now: &mut Vec<T>, from: &[T], to: &[T]) {
+    // Whether what all three have is still in `from`'s order: only then is the
+    // order part of what the step takes back. Someone else's order stays.
+    let ordered = {
+        let mut here = ids_among(now, from);
+        here.retain(|id| find(to, id).is_some());
+        let mut was = ids_among(from, now);
+        was.retain(|id| find(to, id).is_some());
+        here == was
+    };
     // What `to` does not have goes, unless someone changed it since.
     now.retain(|item| find(to, item.id()).is_some() || find(from, item.id()) != Some(item));
     for (at, item) in to.iter().enumerate() {
@@ -126,6 +144,23 @@ fn take_items<T: Item>(now: &mut Vec<T>, from: &[T], to: &[T]) {
             }
             _ => {}
         }
+    }
+    if ordered {
+        put_in_order(now, to);
+    }
+}
+
+/// Put the items of `now` that `to` has into `to`'s order, in the places they
+/// hold together.
+fn put_in_order<T: Item>(now: &mut [T], to: &[T]) {
+    let place_in_to = |item: &T| to.iter().position(|other| other.id() == item.id());
+    let places: Vec<usize> = (0..now.len())
+        .filter(|&at| place_in_to(&now[at]).is_some())
+        .collect();
+    let mut items: Vec<T> = places.iter().map(|&at| now[at].clone()).collect();
+    items.sort_by_key(|item| place_in_to(item));
+    for (at, item) in places.into_iter().zip(items) {
+        now[at] = item;
     }
 }
 
@@ -407,5 +442,55 @@ mod tests {
         let mut now = with(vec![parameter("value")]);
         assert!(edit.step(&mut now, false));
         assert!(now == edit.before);
+    }
+
+    /// Replace the open copy as a tool does.
+    fn replace(
+        undo: &plugin_editor_api::UndoService,
+        editor: &Entity<TraitEditor>,
+        change: impl FnOnce(&mut serde_json::Value),
+        cx: &mut VisualTestContext,
+    ) {
+        editor.update(cx, |editor, cx| editor.hand_over(undo, cx));
+        let path = editor.read_with(cx, |editor, _| editor.file_path.clone());
+        let open = undo.contents(&plugin_editor_api::DocumentId::for_path(&path));
+        let [open] = open.as_slice() else {
+            panic!("the editor is handed over once, not {} times", open.len());
+        };
+        gpui::TestAppContext::update(cx, |cx| {
+            let state = open.state(cx).expect("the form");
+            assert!(!state.cannot_undo);
+            let mut asset = serde_json::from_str(&state.text).expect("the form's JSON");
+            change(&mut asset);
+            open.replace(&state.text, &asset.to_string(), cx)
+                .expect("replaced");
+        });
+    }
+
+    #[gpui::test]
+    fn undo_takes_back_a_reordering_replacement(cx: &mut TestAppContext) {
+        let undo = plugin_editor_api::UndoService::default();
+        let (editor, cx) = open(cx);
+        let before = editor.read_with(cx, |editor, cx| editor.form(cx));
+
+        replace(
+            &undo,
+            &editor,
+            |asset| {
+                asset["methods"][0]["signature"]["params"]
+                    .as_array_mut()
+                    .expect("params")
+                    .reverse();
+                asset["methods"].as_array_mut().expect("methods").reverse();
+            },
+            cx,
+        );
+        let after = editor.read_with(cx, |editor, cx| editor.form(cx));
+        assert!(after != before);
+
+        editor.update_in(cx, |editor, window, cx| editor.step(false, window, cx));
+        assert!(editor.read_with(cx, |editor, cx| editor.form(cx) == before));
+        editor.update_in(cx, |editor, window, cx| editor.step(true, window, cx));
+        assert!(editor.read_with(cx, |editor, cx| editor.form(cx) == after));
     }
 }

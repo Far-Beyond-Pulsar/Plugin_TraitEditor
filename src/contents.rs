@@ -62,6 +62,22 @@ fn object(text: &str) -> Result<Map<String, Value>, String> {
     }
 }
 
+/// What is given, upgraded as the editor upgrades the file it reads, so that
+/// an old file can be sent back as it was read. `meta` is not added: left out,
+/// it stays as the file has it.
+fn upgraded(new: Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let meta_given = new.contains_key("meta");
+    let value = crate::normalize_legacy_trait(Value::Object(new))
+        .map_err(|error| format!("contents: {error}"))?;
+    let Value::Object(mut new) = value else {
+        return Err("contents: must be a JSON object".to_owned());
+    };
+    if !meta_given {
+        new.remove("meta");
+    }
+    Ok(new)
+}
+
 /// `text` as the editor reads it.
 fn read(text: &str) -> Option<(Map<String, Value>, TraitAsset)> {
     let value = serde_json::from_str::<Value>(text).ok()?;
@@ -206,7 +222,7 @@ fn check_contents(check: &AssetCheck<'_>) -> Result<AssetChecked, String> {
         )
         .map_err(|error| error.to_string())?;
     }
-    let mut new = object(check.contents)?;
+    let mut new = upgraded(object(check.contents)?)?;
     let current = read(check.current);
     let old = current
         .as_ref()
