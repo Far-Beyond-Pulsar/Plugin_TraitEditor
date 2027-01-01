@@ -15,9 +15,10 @@ use ui::{
     dock::{Panel, PanelEvent, PanelState},
     h_flex,
     input::{InputEvent, InputState, TextInput},
-    v_flex, ActiveTheme, Disableable,
+    v_flex, ActiveTheme, Disableable, Sizable,
 };
-use ui_common::document_io;
+use ui_common::document_io::Seen;
+use ui_common::{chrome, document_io};
 use ui_types_common::{
     validate_name, MethodParam, MethodSignature, TraitAsset, TraitMethod, TypeKind, TypeRef,
 };
@@ -138,6 +139,9 @@ pub struct TraitEditor {
     /// The file being read. The fields are not shown until it is, so nothing
     /// can be typed that reading it would replace, or saved over it.
     loading: Option<Task<()>>,
+    /// What the file held when it was last read or written here.
+    seen: Seen,
+    me: WeakEntity<Self>,
 }
 
 impl TraitEditor {
@@ -145,11 +149,15 @@ impl TraitEditor {
         let empty = empty_asset(file_path.as_path());
         let mut editor = Self::from_asset(file_path.clone(), empty, None, window, cx);
         editor.share = Some(share_model(SHARED_FIELDS, window, cx));
+        let seen = editor.seen.clone();
         editor.loading = Some(document_io::read_in(
             window,
             cx,
             &file_path,
-            |path| crate::load_trait(path).map_err(|error| error.to_string()),
+            move |path| {
+                seen.note_file(path);
+                crate::load_trait(path).map_err(|error| error.to_string())
+            },
             |editor, read, window, cx| editor.loaded(read, window, cx),
         ));
         editor
@@ -182,11 +190,13 @@ impl TraitEditor {
         // The dock and the host may hold these already.
         let focus_handle = self.focus_handle.clone();
         let history = self.history.clone();
+        let seen = self.seen.clone();
         *self = Self::from_asset(self.file_path.clone(), asset, load_error, window, cx);
         self.share = share;
         self.focus_handle = focus_handle;
         lock(&history).clear();
         self.history = history;
+        self.seen = seen;
     }
 
     pub(super) fn is_loading(&self) -> bool {
@@ -205,6 +215,8 @@ impl TraitEditor {
         let mut editor = Self {
             share: None,
             loading: None,
+            seen: Seen::default(),
+            me: cx.weak_entity(),
             file_path,
             focus_handle: cx.focus_handle(),
             name: Field::RustName.input(&asset.name, window, cx),
@@ -421,43 +433,62 @@ impl TraitEditor {
     /// Check the fields against the project's types and write them, off the UI
     /// thread. They stay unsaved until the file has them.
     fn save(&mut self, cx: &mut Context<Self>) {
+        // How it went is in the status line.
+        drop(self.save_then(false, cx));
+    }
+
+    /// With `keep_theirs`, a file someone else wrote since it was read is not
+    /// replaced.
+    fn save_then(&mut self, keep_theirs: bool, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         if self.is_loading() {
-            return;
+            return Task::ready(Err("the trait is still being read".to_owned()));
         }
         if let Some(error) = &self.load_error {
             self.save_status = Some(Err(
                 t!("TraitEditor.Error.SourceFailed", error = error).to_string()
             ));
             cx.notify();
-            return;
+            return Task::ready(Err(
+                t!("TraitEditor.Error.SourceFailed", error = error).to_string()
+            ));
         }
         let asset = match self.build_asset(cx) {
             Ok(asset) => asset,
             Err(error) => {
-                self.save_status = Some(Err(error));
+                self.save_status = Some(Err(error.clone()));
                 cx.notify();
-                return;
+                return Task::ready(Err(error));
             }
         };
         // The id it is written with, so a later save keeps it.
         self.id = asset.id.clone();
 
         let written = asset.clone();
-        document_io::write(
+        let seen = self.seen.clone();
+        cx.notify();
+        document_io::write_then(
             cx,
             self.file_path.clone(),
-            move |path| write_trait(path, &written),
+            move |path| {
+                // The bytes `write_trait` writes.
+                let bytes = serde_json::to_vec_pretty(&written).unwrap_or_default();
+                if keep_theirs {
+                    seen.check(path, &bytes)?;
+                }
+                write_trait(path, &written)?;
+                seen.note(&bytes);
+                Ok(())
+            },
             move |editor, result, cx| {
                 // What was typed meanwhile is not in the file.
                 if result.is_ok() && editor.build_asset(cx).ok().as_ref() == Some(&asset) {
                     editor.dirty = false;
                     lock(&editor.history).mark_saved();
                 }
-                editor.save_status = Some(result);
+                editor.save_status = Some(result.clone());
                 cx.notify();
             },
-        );
-        cx.notify();
+        )
     }
 
     fn reset_to_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,6 +518,14 @@ impl Panel for TraitEditor {
 
     fn tab_unsaved(&self, _cx: &App) -> bool {
         self.dirty
+    }
+
+    fn can_save_tab(&self, _cx: &App) -> bool {
+        !self.is_loading() && self.load_error.is_none()
+    }
+
+    fn save_tab(&mut self, _: &mut Window, cx: &mut App) -> ui::dock::SaveTab {
+        document_io::save_later(self.me.clone(), cx, |editor, cx| editor.save_then(true, cx))
     }
 
     fn title(&self, _window: &Window, _cx: &App) -> AnyElement {
@@ -520,6 +559,7 @@ impl Render for TraitEditor {
                 t!("TraitEditor.Save").to_string()
             })
             .disabled(self.load_error.is_some())
+            .small()
             .primary()
             .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
 
@@ -535,32 +575,32 @@ impl Render for TraitEditor {
 
         let load_error = self.load_error.clone();
         let save_status = self.save_status.clone();
+        let toolbar = chrome::toolbar(cx)
+            .child(edit_menu)
+            .child(div().flex_1())
+            .child(save_button);
         let editor = v_flex()
-            .size_full()
+            .id("trait-page")
+            .flex_1()
+            .min_h_0()
             .gap_4()
             .p_4()
             .overflow_y_scroll()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
+                v_flex()
+                    .gap_1()
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(t!("TraitEditor.Heading").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(self.file_path.to_string_lossy().to_string()),
-                            ),
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("TraitEditor.Heading").to_string()),
                     )
-                    .child(h_flex().gap_2().child(edit_menu).child(save_button)),
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(self.file_path.to_string_lossy().to_string()),
+                    ),
             )
             .when_some(load_error, |element, error| {
                 element.child(
@@ -623,12 +663,14 @@ impl Render for TraitEditor {
                     .map(|(method_index, method)| {
                         let remove = Button::new(format!("remove-method-{method_index}"))
                             .label(t!("TraitEditor.Remove").to_string())
+                            .small()
                             .danger()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.remove_method(method_index, window, cx)
                             }));
                         let add_parameter = Button::new(format!("add-param-{method_index}"))
                             .label(t!("TraitEditor.AddParameter").to_string())
+                            .small()
                             .ghost()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.add_parameter(method_index, window, cx)
@@ -708,6 +750,7 @@ impl Render for TraitEditor {
             .child(
                 Button::new("add-method")
                     .label(t!("TraitEditor.AddMethod").to_string())
+                    .small()
                     .on_click(cx.listener(|this, _, window, cx| this.add_method(window, cx))),
             )
             .when_some(save_status, |element, result| {
@@ -736,7 +779,7 @@ impl Render for TraitEditor {
             .on_action(cx.listener(|this, _: &Redo, window, cx| {
                 this.step_or_leave_to_field(true, window, cx)
             }))
-            .child(editor)
+            .child(v_flex().size_full().child(toolbar).child(editor))
             .into_any_element()
     }
 }
@@ -949,7 +992,7 @@ fn section(title: String) -> impl IntoElement {
     div()
         .pt_2()
         .text_sm()
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .child(title)
 }
 
@@ -990,6 +1033,40 @@ mod load_tests {
             std::fs::read_to_string(&path).unwrap(),
             "{ definitely not json"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[gpui::test]
+    fn a_save_for_the_person_leaves_a_file_someone_else_wrote(cx: &mut TestAppContext) {
+        cx.update(ui::init);
+        let dir = std::env::temp_dir().join(format!("trait_editor_theirs_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Held.trait.json");
+        std::fs::write(&path, "{}").unwrap();
+
+        let opened = path.clone();
+        let (editor, cx) =
+            cx.add_window_view(move |window, cx| TraitEditor::open(opened, window, cx));
+        cx.run_until_parked();
+        std::fs::write(&path, "theirs").unwrap();
+
+        let save = editor.update_in(cx, |editor, window, cx| {
+            // A file that did not load is not saved at all.
+            editor.load_error = None;
+            editor.save_tab(window, cx)
+        });
+        let ended = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let told = ended.clone();
+        cx.update(|_, cx| {
+            cx.spawn(async move |_| *told.borrow_mut() = Some(save.await))
+                .detach();
+        });
+        cx.run_until_parked();
+        ui_common::document_io::wait_for_writes();
+        cx.run_until_parked();
+
+        assert!(matches!(*ended.borrow(), Some(Err(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
