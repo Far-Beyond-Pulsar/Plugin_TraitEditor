@@ -572,6 +572,7 @@ impl OpenContents for Handle {
         Ok(OpenContentsState {
             text: editor.contents(cx)?,
             unsaved: editor.dirty,
+            cannot_undo: false,
         })
     }
 
