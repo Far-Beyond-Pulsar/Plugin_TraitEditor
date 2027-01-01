@@ -22,6 +22,8 @@ ui.workspace = true
 plugin_editor_api = { workspace = true, features = ["editor"] }
 engine_fs.workspace = true
 ui_types_common.workspace = true
+# The project's traits, which supertraits and names are checked against.
+pulsar_traits = { workspace = true }
 # Reading and writing the file off the UI thread.
 ui_common.workspace = true
 plugin_manager = { workspace = true }
@@ -36,6 +38,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 gpui-ce = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
