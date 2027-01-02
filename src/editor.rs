@@ -470,12 +470,11 @@ impl TraitEditor {
             cx,
             self.file_path.clone(),
             move |path| {
-                // The bytes `write_trait` writes.
-                let bytes = serde_json::to_vec_pretty(&written).unwrap_or_default();
+                let bytes = trait_bytes(path, &written)?;
                 if keep_theirs {
                     seen.check(path, &bytes)?;
                 }
-                write_trait(path, &written)?;
+                write_trait(path, &written, &bytes)?;
                 seen.note(&bytes);
                 Ok(())
             },
@@ -934,14 +933,33 @@ fn non_empty(value: String) -> Option<String> {
 
 /// Write `asset` to `path` if it is valid among the project's types. Blocks:
 /// not for the UI thread.
-fn write_trait(path: &std::path::Path, asset: &TraitAsset) -> Result<(), String> {
+/// The text of `asset`'s file. It names the schema the file at `path` names
+/// now, or the engine's.
+fn trait_bytes(path: &std::path::Path, asset: &TraitAsset) -> Result<Vec<u8>, String> {
+    #[derive(serde::Serialize)]
+    struct TraitFile<'a> {
+        #[serde(rename = "$schema")]
+        schema: String,
+        #[serde(flatten)]
+        asset: &'a TraitAsset,
+    }
+    let named = engine_fs::virtual_fs::read_file(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|old| Some(old.get("$schema")?.as_str()?.to_owned()));
+    let file = TraitFile {
+        schema: named.unwrap_or_else(|| crate::SCHEMA.to_owned()),
+        asset,
+    };
+    serde_json::to_vec_pretty(&file)
+        .map_err(|error| t!("TraitEditor.Error.Serialize", error = error.to_string()).to_string())
+}
+
+fn write_trait(path: &std::path::Path, asset: &TraitAsset, bytes: &[u8]) -> Result<(), String> {
     let index = load_type_index_for_asset(path)?;
     ui_types_common::validate_trait(asset, &index)
         .map_err(|error| t!("TraitEditor.Error.Invalid", error = error.to_string()).to_string())?;
-    let bytes = serde_json::to_vec_pretty(asset).map_err(|error| {
-        t!("TraitEditor.Error.Serialize", error = error.to_string()).to_string()
-    })?;
-    engine_fs::virtual_fs::save_file(path, &bytes)
+    engine_fs::virtual_fs::save_file(path, bytes)
         .map_err(|error| t!("TraitEditor.Error.Save", error = error.to_string()).to_string())
 }
 
@@ -1068,5 +1086,28 @@ mod load_tests {
         assert!(matches!(*ended.borrow(), Some(Err(_))));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::{trait_bytes, TraitAsset};
+
+    #[test]
+    fn a_saved_trait_names_its_schema_and_keeps_the_persons() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = dir.join("A.trait.json");
+        let asset: TraitAsset = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1, "typeKind": "trait", "name": "A", "displayName": "A",
+            "methods": []
+        }))
+        .unwrap();
+        let named = |bytes: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["$schema"].clone()
+        };
+        assert_eq!(named(&trait_bytes(&path, &asset).unwrap()), crate::SCHEMA);
+        engine_fs::virtual_fs::save_file(&path, br#"{ "$schema": "mine.json" }"#).unwrap();
+        assert_eq!(named(&trait_bytes(&path, &asset).unwrap()), "mine.json");
+        engine_fs::virtual_fs::delete_path(&dir).unwrap();
     }
 }

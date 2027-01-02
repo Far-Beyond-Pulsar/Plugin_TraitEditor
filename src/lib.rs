@@ -18,6 +18,9 @@ mod examples;
 
 pub use editor::TraitEditor;
 
+/// What a new trait file names as its schema.
+const SCHEMA: &str = "https://github.com/Far-Beyond-Pulsar/Pulsar-Native/raw/refs/heads/main/tools/schemas/trait.schema.json";
+
 /// The trait editor's provider (the plugin `pulsar.trait_editor`, an editor
 /// tool: this crate is its root).
 pub struct TraitEditorBuiltinProvider;
@@ -36,6 +39,7 @@ impl BuiltinEditorProvider for TraitEditorBuiltinProvider {
             color: gpui::rgb(0x8B7CF6).into(),
             structure: FileStructure::Standalone,
             default_content: serde_json::json!({
+                "$schema": SCHEMA,
                 "schemaVersion": 1,
                 "typeKind": "trait",
                 "name": "NewTrait",
