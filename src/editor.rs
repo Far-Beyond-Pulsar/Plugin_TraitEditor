@@ -1,3 +1,5 @@
+#![cfg_attr(test, expect(clippy::disallowed_methods))]
+
 mod history;
 mod shared;
 
@@ -1005,7 +1007,7 @@ fn labeled_input(label: String, input: impl IntoElement) -> impl IntoElement {
 
 #[cfg(test)]
 mod load_tests {
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
 
     use core::prelude::v1::test;
 

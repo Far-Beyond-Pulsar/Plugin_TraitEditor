@@ -287,7 +287,7 @@ mod tests {
             |editor, window, cx| editor.remove_method(2, window, cx),
         ];
         for edit in edits {
-            editor.update_in(cx, |editor, window, cx| edit(editor, window, cx));
+            editor.update_in(cx, edit);
             seen.push(form(&editor, cx));
         }
         for at in (0..edits.len()).rev() {
