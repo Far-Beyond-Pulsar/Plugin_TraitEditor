@@ -3,6 +3,8 @@ name = "trait_editor_plugin"
 license = "MPL-2.0"
 version = "0.1.1"
 edition = "2021"
+authors = ["Far Beyond Pulsar"]
+repository = "https://github.com/Far-Beyond-Pulsar/Plugin_TraitEditor"
 publish = false
 description = "The trait asset editor (pulsar.trait_editor): an editor tool, this crate its root"
 

@@ -1,11 +1,21 @@
-# Plugin_TraitEditor
+# Trait Editor
 
-The editor of trait definitions (`.trait.json`) for Pulsar projects.
+Edit traits: sets of methods that a class can have, such as Damageable or Interactable.
 
-`pulsar.trait_editor` ("Trait Editor") is a plugin of
-[Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), which
-vendors this repository as a git submodule at `plugins/vendor/trait_editor`. A
-project turns it on or off in its `Pulsar.toml` (`[plugins]`).
+## Getting started
+
+In **Files**, right-click, choose **New** and pick **Trait Definition**. Double-click the file to open it. The form lets you set the name, description, supertraits and methods. Several people can edit one trait at once.
+
+Example traits are shown read-only in the plugin's folder.
+
+## What you need
+
+Pulsar. The plugin comes with the engine and is on by default, so there is nothing to install. A project can turn it off in its `Pulsar.toml`:
+
+```toml
+[plugins]
+"pulsar.trait_editor" = false
+```
 
 ## What it does
 
@@ -23,7 +33,14 @@ belong to the engine; this plugin only edits their files.
 It is not [Plugin_Trait](https://github.com/Far-Beyond-Pulsar/Plugin_Trait), an
 earlier trait editor that Pulsar-Native does not use.
 
-## Layout
+## For developers
+
+`pulsar.trait_editor` ("Trait Editor") is a plugin of
+[Pulsar-Native](https://github.com/Far-Beyond-Pulsar/Pulsar-Native), which
+vendors this repository as a git submodule at `plugins/vendor/trait_editor`. A
+project turns it on or off in its `Pulsar.toml` (`[plugins]`).
+
+### Layout
 
 | Path | What |
 |---|---|
@@ -31,7 +48,7 @@ earlier trait editor that Pulsar-Native does not use.
 | `src/editor.rs`, `src/editor/shared.rs` | The editor, and shared editing |
 | `examples_assets/examples/` | Example traits (Damageable, Interactable, Lootable), shown read-only in the editor |
 
-## Building and testing
+### Building and testing
 
 This plugin's crates are members of Pulsar-Native's workspace (their
 dependencies are `workspace = true`), so it builds only inside a Pulsar-Native
