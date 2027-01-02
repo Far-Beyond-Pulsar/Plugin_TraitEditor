@@ -13,6 +13,8 @@ use ui::dock::PanelView;
 
 rust_i18n::i18n!("locales", fallback = "en");
 
+mod check;
+mod contents;
 mod editor;
 mod examples;
 
@@ -70,8 +72,9 @@ impl BuiltinEditorProvider for TraitEditorBuiltinProvider {
         cx: &mut App,
     ) -> Result<Arc<dyn PanelView>, PluginError> {
         let panel = cx.new(|cx| {
-            let editor = TraitEditor::open(file_path, window, cx);
+            let mut editor = TraitEditor::open(file_path, window, cx);
             editor.set_undo_service(&editor_context.services.undo);
+            editor.hand_over(&editor_context.services.undo, cx);
             editor
         });
         Ok(Arc::new(panel))
@@ -97,6 +100,7 @@ pub fn build(p: &mut pulsar_plugins::PluginBuilder) {
         id: "com.pulsar.trait-editor",
         create: || Arc::new(TraitEditorBuiltinProvider),
     });
+    p.add(contents::registration(p.origin()));
 }
 
 /// The type editor is also useful to project validation and plugin callers.
